@@ -15,17 +15,19 @@ import {
 } from "lucide-react";
 
 import {
+  computeEffectiveGrams,
   createIngredientFromBarcode,
   scaleMacrosForGrams,
 } from "@/lib/nutrition";
 import type {
   BarcodeProduct,
+  IngredientUnit,
   MealIngredient,
 } from "@/types/nutrition";
 
 /** Props for {@link BarcodeScannerPanel}. */
 export interface BarcodeScannerPanelProps {
-  /** Callback invoked when the user confirms a scanned product and gram weight. */
+  /** Callback invoked when the user confirms a scanned product and portion. */
   onAddIngredient: (ingredient: MealIngredient) => void;
 }
 
@@ -54,8 +56,11 @@ const QUICK_SAMPLE_BARCODES = [
   { code: "3017620422003", label: "Nutella" },
 ] as const;
 
-/** Quick portion presets (grams) shown beneath the weight input. */
+/** Quick portion presets (grams) shown beneath the quantity input in `g` mode. */
 const GRAM_PRESETS = [30, 50, 100, 150, 200] as const;
+
+/** Quick portion presets (pieces) shown beneath the quantity input in `pieces` mode. */
+const PIECE_PRESETS = [0.5, 1, 2, 3, 4] as const;
 
 /** Formats macro numbers without unnecessary trailing `.0`. */
 function fmt(val: number): string {
@@ -66,8 +71,10 @@ function fmt(val: number): string {
  * Method A — Packaged Barcode Scanner & Manual Lookup panel.
  *
  * Uses `html5-qrcode` via **dynamic `import()`** inside client event handlers
- * so Next.js SSR never evaluates browser-only camera APIs. Always exposes a
- * numeric manual fallback input for desktop testing or damaged labels.
+ * so Next.js SSR never evaluates browser-only camera APIs. When Open Food Facts
+ * returns `serving_quantity`, it pre-fills `grams_per_piece` and lets users
+ * toggle seamlessly between Grams (`g`) and Pieces (`pcs`), or manually define
+ * the weight per piece when no serving size is provided.
  */
 export function BarcodeScannerPanel({
   onAddIngredient,
@@ -84,7 +91,9 @@ export function BarcodeScannerPanel({
   const [lookupError, setLookupError] = useState<string | null>(null);
 
   const [product, setProduct] = useState<BarcodeProduct | null>(null);
-  const [gramsInput, setGramsInput] = useState("100");
+  const [unit, setUnit] = useState<IngredientUnit>("g");
+  const [quantityInput, setQuantityInput] = useState("100");
+  const [gramsPerPieceInput, setGramsPerPieceInput] = useState("");
   const [imageLoadFailed, setImageLoadFailed] = useState(false);
 
   /** Gracefully stops and cleans up any active camera stream. */
@@ -135,24 +144,42 @@ export function BarcodeScannerPanel({
         { method: "GET" }
       );
       const rawText = await response.text();
-      let payload: { product?: BarcodeProduct; error?: string; details?: string } | null = null;
+      let payload: {
+        product?: BarcodeProduct;
+        error?: string;
+        details?: string;
+      } | null = null;
       try {
-        payload = rawText ? (JSON.parse(rawText) as { product?: BarcodeProduct; error?: string; details?: string }) : null;
+        payload = rawText
+          ? (JSON.parse(rawText) as {
+              product?: BarcodeProduct;
+              error?: string;
+              details?: string;
+            })
+          : null;
       } catch {
         payload = null;
       }
 
       if (!response.ok || !payload?.product) {
         setProduct(null);
-        const errorTitle = payload?.error ?? `Lookup failed (HTTP ${response.status}).`;
+        const errorTitle =
+          payload?.error ?? `Lookup failed (HTTP ${response.status}).`;
         const errorDetail = payload?.details;
         setLookupError(errorDetail ? `${errorTitle} ${errorDetail}` : errorTitle);
         return;
       }
 
-      setProduct(payload.product);
-      setManualCode(payload.product.code);
-      setGramsInput("100");
+      const found = payload.product;
+      setProduct(found);
+      setManualCode(found.code);
+      setUnit("g");
+      setQuantityInput("100");
+      setGramsPerPieceInput(
+        found.servingQuantityGrams !== undefined
+          ? String(found.servingQuantityGrams)
+          : ""
+      );
     } catch {
       setProduct(null);
       setLookupError(
@@ -236,18 +263,60 @@ export function BarcodeScannerPanel({
     void lookupBarcode(manualCode);
   };
 
-  const parsedGrams = Number(gramsInput);
-  const safeGrams =
-    Number.isFinite(parsedGrams) && parsedGrams > 0 ? parsedGrams : 0;
+  const handleSwitchUnit = (nextUnit: IngredientUnit) => {
+    if (nextUnit === unit) return;
+    setUnit(nextUnit);
+
+    if (nextUnit === "pieces") {
+      // Pre-populate piece count to 1 (or preserve a sensible count).
+      setQuantityInput("1");
+      if (!gramsPerPieceInput && product?.servingQuantityGrams) {
+        setGramsPerPieceInput(String(product.servingQuantityGrams));
+      }
+    } else {
+      const gpp = Number(gramsPerPieceInput);
+      const qty = Number(quantityInput);
+      if (Number.isFinite(gpp) && gpp > 0 && Number.isFinite(qty) && qty > 0) {
+        setQuantityInput(String(Math.round(qty * gpp * 10) / 10));
+      } else {
+        setQuantityInput("100");
+      }
+    }
+  };
+
+  const parsedQty = Number(quantityInput);
+  const safeQuantity =
+    Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : 0;
+  const parsedGpp = Number(gramsPerPieceInput);
+  const safeGramsPerPiece =
+    Number.isFinite(parsedGpp) && parsedGpp > 0 ? parsedGpp : 0;
+
+  const effectiveGrams = computeEffectiveGrams(
+    unit,
+    safeQuantity,
+    unit === "pieces" ? safeGramsPerPiece : undefined
+  );
   const previewMacros = product
-    ? scaleMacrosForGrams(product.per100g, safeGrams)
+    ? scaleMacrosForGrams(product.per100g, effectiveGrams)
     : null;
+  const canConfirmAdd =
+    Boolean(product) &&
+    safeQuantity > 0 &&
+    (unit === "g" || safeGramsPerPiece > 0);
 
   const handleConfirmAdd = () => {
-    if (!product || safeGrams <= 0) return;
-    onAddIngredient(createIngredientFromBarcode(product, safeGrams));
+    if (!product || !canConfirmAdd) return;
+    onAddIngredient(
+      createIngredientFromBarcode(product, {
+        unit,
+        quantity: safeQuantity,
+        gramsPerPiece: safeGramsPerPiece > 0 ? safeGramsPerPiece : undefined,
+      })
+    );
     setProduct(null);
-    setGramsInput("100");
+    setUnit("g");
+    setQuantityInput("100");
+    setGramsPerPieceInput("");
     setManualCode("");
     setImageLoadFailed(false);
   };
@@ -388,7 +457,7 @@ export function BarcodeScannerPanel({
         </div>
       )}
 
-      {/* Found Product Preview & Consumed Weight Prompt */}
+      {/* Found Product Preview & Unit / Portion Prompt */}
       {product && previewMacros && (
         <div
           id="barcode-product-preview"
@@ -451,49 +520,171 @@ export function BarcodeScannerPanel({
             </div>
           )}
 
-          {/* Consumed Weight Prompt */}
-          <div className="space-y-2">
+          {/* Unit Toggle (Grams / Pieces) */}
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-ink">Log by unit</span>
+              <div
+                role="group"
+                aria-label="Measurement unit"
+                className="inline-flex rounded-xl bg-surface p-0.5 shadow-xs ring-1 ring-border"
+              >
+                <button
+                  id="barcode-unit-g"
+                  type="button"
+                  aria-pressed={unit === "g"}
+                  onClick={() => handleSwitchUnit("g")}
+                  className={`rounded-lg px-3 py-1 text-xs font-bold transition ${
+                    unit === "g"
+                      ? "bg-emerald text-white"
+                      : "text-ink-secondary hover:text-ink"
+                  }`}
+                >
+                  Grams (g)
+                </button>
+                <button
+                  id="barcode-unit-pieces"
+                  type="button"
+                  aria-pressed={unit === "pieces"}
+                  onClick={() => handleSwitchUnit("pieces")}
+                  className={`rounded-lg px-3 py-1 text-xs font-bold transition ${
+                    unit === "pieces"
+                      ? "bg-emerald text-white"
+                      : "text-ink-secondary hover:text-ink"
+                  }`}
+                >
+                  Pieces (pcs)
+                </button>
+              </div>
+            </div>
+
+            {/* Quantity Input */}
             <div className="flex items-center justify-between gap-2">
               <label
                 htmlFor="barcode-grams-input"
                 className="text-xs font-bold text-ink"
               >
-                Consumed weight (grams)
+                {unit === "g" ? "Consumed weight (grams)" : "Number of pieces"}
               </label>
               <div className="flex items-center rounded-xl border border-border bg-surface px-2.5 focus-within:border-emerald focus-within:ring-2 focus-within:ring-emerald/15">
                 <input
                   id="barcode-grams-input"
                   type="number"
                   inputMode="decimal"
-                  min={1}
-                  max={10000}
-                  step="1"
-                  value={gramsInput}
-                  onChange={(event) => setGramsInput(event.target.value)}
+                  min={unit === "g" ? 1 : 0.25}
+                  max={unit === "g" ? 10000 : 1000}
+                  step={unit === "g" ? "1" : "0.5"}
+                  value={quantityInput}
+                  onChange={(event) => setQuantityInput(event.target.value)}
                   className="h-10 w-20 bg-transparent text-right font-mono text-base font-bold text-ink tabular-nums outline-none"
                 />
                 <span className="ml-1 font-mono text-xs font-semibold text-ink-muted">
-                  g
+                  {unit === "g" ? "g" : "pcs"}
                 </span>
               </div>
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
-              {GRAM_PRESETS.map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  onClick={() => setGramsInput(String(preset))}
-                  className={`rounded-lg px-2.5 py-1 font-mono text-xs font-semibold transition ${
-                    Number(gramsInput) === preset
-                      ? "bg-emerald text-white"
-                      : "bg-surface text-ink-secondary hover:text-ink"
-                  }`}
-                >
-                  {preset}g
-                </button>
-              ))}
-            </div>
+            {/* Quick Presets */}
+            {unit === "g" ? (
+              <div className="flex flex-wrap gap-1.5">
+                {product.servingQuantityGrams !== undefined && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setQuantityInput(String(product.servingQuantityGrams))
+                    }
+                    className={`rounded-lg px-2.5 py-1 font-mono text-xs font-semibold transition ${
+                      Number(quantityInput) === product.servingQuantityGrams
+                        ? "bg-emerald text-white"
+                        : "bg-surface text-emerald ring-1 ring-emerald/30 hover:bg-emerald-soft"
+                    }`}
+                  >
+                    1 serving ({fmt(product.servingQuantityGrams)}g)
+                  </button>
+                )}
+                {GRAM_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setQuantityInput(String(preset))}
+                    className={`rounded-lg px-2.5 py-1 font-mono text-xs font-semibold transition ${
+                      Number(quantityInput) === preset
+                        ? "bg-emerald text-white"
+                        : "bg-surface text-ink-secondary hover:text-ink"
+                    }`}
+                  >
+                    {preset}g
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap gap-1.5">
+                  {PIECE_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setQuantityInput(String(preset))}
+                      className={`rounded-lg px-2.5 py-1 font-mono text-xs font-semibold transition ${
+                        Number(quantityInput) === preset
+                          ? "bg-emerald text-white"
+                          : "bg-surface text-ink-secondary hover:text-ink"
+                      }`}
+                    >
+                      {preset} {preset === 1 ? "pc" : "pcs"}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Editable Weight per Piece */}
+                <div className="rounded-xl bg-surface/80 p-3 ring-1 ring-border">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="barcode-grams-per-piece-input"
+                      className="text-xs font-bold text-ink"
+                    >
+                      Weight per piece (g)
+                    </label>
+                    <div className="flex items-center rounded-lg border border-border bg-surface px-2 focus-within:border-emerald focus-within:ring-2 focus-within:ring-emerald/15">
+                      <input
+                        id="barcode-grams-per-piece-input"
+                        type="number"
+                        inputMode="decimal"
+                        min={0.5}
+                        max={10000}
+                        step="1"
+                        placeholder="e.g. 30"
+                        value={gramsPerPieceInput}
+                        onChange={(event) =>
+                          setGramsPerPieceInput(event.target.value)
+                        }
+                        className="h-9 w-16 bg-transparent text-right font-mono text-sm font-bold text-ink tabular-nums outline-none"
+                      />
+                      <span className="ml-1 font-mono text-xs font-semibold text-ink-muted">
+                        g
+                      </span>
+                    </div>
+                  </div>
+                  <p className="mt-1.5 text-[11px] leading-snug text-ink-muted tabular-nums">
+                    {product.servingQuantityGrams !== undefined ? (
+                      <span className="font-medium text-emerald">
+                        Pre-filled from Open Food Facts serving size (
+                        {fmt(product.servingQuantityGrams)}g). Edit anytime.
+                      </span>
+                    ) : (
+                      "Not provided by Open Food Facts — enter the weight of one piece/serving."
+                    )}
+                    {safeQuantity > 0 && safeGramsPerPiece > 0 && (
+                      <span className="ml-1 font-semibold text-ink-secondary">
+                        Total: {safeQuantity}{" "}
+                        {safeQuantity === 1 ? "pc" : "pcs"} ×{" "}
+                        {fmt(safeGramsPerPiece)}g = {fmt(effectiveGrams)}g
+                      </span>
+                    )}
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Live Computed Macros */}
@@ -547,12 +738,18 @@ export function BarcodeScannerPanel({
           <button
             id="barcode-add-to-meal-btn"
             type="button"
-            disabled={safeGrams <= 0}
+            disabled={!canConfirmAdd}
             onClick={handleConfirmAdd}
-            className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-emerald px-4 text-sm font-bold text-white shadow-sm transition hover:bg-emerald-hover active:scale-[0.99] disabled:opacity-50"
+            className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-emerald px-4 text-sm font-bold text-white shadow-sm transition hover:bg-emerald-hover active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Plus className="h-4 w-4" />
-            Add {safeGrams > 0 ? `${fmt(safeGrams)}g ` : ""}to Current Meal
+            {canConfirmAdd
+              ? unit === "pieces"
+                ? `Add ${safeQuantity} ${safeQuantity === 1 ? "pc" : "pcs"} (${fmt(effectiveGrams)}g) to Meal`
+                : `Add ${fmt(effectiveGrams)}g to Current Meal`
+              : unit === "pieces" && safeGramsPerPiece <= 0
+                ? "Enter weight per piece to add"
+                : "Add to Current Meal"}
           </button>
         </div>
       )}

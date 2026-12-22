@@ -3,12 +3,16 @@
  *
  * Both Method A (barcode-scanned packaged foods via Open Food Facts) and
  * Method B (AI food photo estimates via Gemini 2.5 Flash) normalize into
- * the unified {@link MealIngredient} interface so staging, inline gram edits,
- * saving, and daily dashboard aggregation share one code path.
+ * the unified {@link MealIngredient} interface so staging, inline gram or
+ * piece-count edits, saving, re-logging, and daily dashboard aggregation
+ * share one code path.
  */
 
 /** Origin method used to add an ingredient to a meal. */
 export type IngredientSource = "barcode" | "ai-photo";
+
+/** Measurement unit supported for every ingredient across MacroLens. */
+export type IngredientUnit = "g" | "pieces";
 
 /** Core energy and macronutrient values expressed in kilocalories and grams. */
 export interface MacroNutrients {
@@ -23,35 +27,52 @@ export interface MacroNutrients {
 }
 
 /**
- * Unified ingredient record shared by both the "Current Meal" staging list
- * and persisted {@link LoggedMeal} entries.
+ * Unified ingredient record shared by the "Current Meal" staging list,
+ * the Saved / Recent Meals picker, and persisted {@link LoggedMeal} rows
+ * stored in Supabase (`public.meals.items` JSONB).
  *
  * An immutable {@link per100g} baseline is retained alongside the computed
- * totals so repeated inline gram edits never accumulate floating-point or
- * rounding drift, and clearing the weight field to `0` temporarily does not
- * erase the item's nutritional density.
+ * totals so repeated inline gram or piece edits never accumulate floating-point
+ * or rounding drift, and temporarily clearing the input to `0` does not erase
+ * the item's nutritional density.
  */
 export interface MealIngredient {
-  /** Unique client-generated identifier for React keying and edits. */
+  /** Unique client-generated identifier (UUID) for React keying and edits. */
   id: string;
   /** Human-readable food or product name. */
   name: string;
   /** Input workflow that created this ingredient. */
   source: IngredientSource;
-  /** Current portion weight in grams (g). */
+  /** Active display/editing unit: weight in grams (`"g"`) or countable items (`"pieces"`). */
+  unit: IngredientUnit;
+  /**
+   * Quantity expressed in {@link unit}.
+   * Equals `grams` when `unit === "g"`, or the piece count when `unit === "pieces"`.
+   */
+  quantity: number;
+  /**
+   * Weight of a single piece/serving in grams.
+   * Used to convert `quantity` (when `unit === "pieces"`) into effective {@link grams}
+   * and preserved when toggling between `"pieces"` and `"g"`.
+   */
+  grams_per_piece?: number;
+  /**
+   * Effective total portion weight in grams (g).
+   * Always synchronized as `unit === "pieces" ? quantity * grams_per_piece : quantity`.
+   */
   grams: number;
   /**
    * Immutable reference nutrition density per 100g.
-   * Used as the source of truth whenever `grams` changes.
+   * Used as the source of truth whenever `quantity`, `unit`, or `grams_per_piece` changes.
    */
   per100g: MacroNutrients;
-  /** Computed energy in kcal for the current `grams` weight. */
+  /** Computed energy in kcal for the current effective {@link grams} weight. */
   calories: number;
-  /** Computed protein in grams for the current `grams` weight. */
+  /** Computed protein in grams for the current effective {@link grams} weight. */
   protein_g: number;
-  /** Computed carbohydrates in grams for the current `grams` weight. */
+  /** Computed carbohydrates in grams for the current effective {@link grams} weight. */
   carbs_g: number;
-  /** Computed fat in grams for the current `grams` weight. */
+  /** Computed fat in grams for the current effective {@link grams} weight. */
   fat_g: number;
   /** Original EAN/UPC barcode number (present for `barcode` items). */
   barcode?: string;
@@ -76,6 +97,11 @@ export interface BarcodeProduct {
   brand?: string;
   /** Optional serving size label (e.g. "30 g" or "1 cup"). */
   servingSize?: string;
+  /**
+   * Parsed serving weight in grams (or ml-equivalent) when available from
+   * Open Food Facts `serving_quantity` / `serving_size`. Pre-fills `grams_per_piece`.
+   */
+  servingQuantityGrams?: number;
   /** Optional small front-of-pack product image URL. */
   imageUrl?: string;
   /** Reference nutrition density per 100g (or 100ml for beverages). */
@@ -96,15 +122,21 @@ export interface BarcodeProduct {
 export interface AiFoodAnalysisItem {
   /** Specific name of the identified food component. */
   name: string;
-  /** Visually estimated portion weight in grams (positive number). */
+  /** Recommended logging unit: `"pieces"` for countable items, `"g"` for bulk foods. */
+  unit: IngredientUnit;
+  /** Estimated count in {@link unit} (e.g. `2` eggs or `165` grams of chicken). */
+  quantity: number;
+  /** Estimated weight per single piece in grams (populated when `unit === "pieces"`). */
+  estimated_grams_per_piece?: number;
+  /** Visually estimated total edible portion weight in grams (positive number). */
   estimated_grams: number;
-  /** Estimated total calories (kcal) for `estimated_grams`. */
+  /** Estimated total calories (kcal) for the full portion. */
   calories: number;
-  /** Estimated protein (g) for `estimated_grams`. */
+  /** Estimated protein (g) for the full portion. */
   protein_g: number;
-  /** Estimated carbohydrates (g) for `estimated_grams`. */
+  /** Estimated carbohydrates (g) for the full portion. */
   carbs_g: number;
-  /** Estimated fat (g) for `estimated_grams`. */
+  /** Estimated fat (g) for the full portion. */
   fat_g: number;
   /** Brief note covering portion cues, uncertainty, and oil/sauce assumptions. */
   confidence_note: string;
@@ -116,15 +148,15 @@ export interface AiFoodAnalysisResponse {
   items: AiFoodAnalysisItem[];
 }
 
-/** A finalized meal persisted in the storage repository. */
+/** A finalized meal persisted in Supabase (`public.meals`). */
 export interface LoggedMeal {
-  /** Unique meal identifier. */
+  /** Unique meal UUID. */
   id: string;
   /** User-provided or default meal label (e.g. "Post-Workout Lunch"). */
   name: string;
-  /** Local calendar date key in `YYYY-MM-DD` format. */
+  /** Local calendar date key in `YYYY-MM-DD` format (`logged_date`). */
   dateKey: string;
-  /** ISO-8601 timestamp recorded when the meal was saved. */
+  /** ISO-8601 timestamp recorded when the meal was saved (`created_at`). */
   createdAt: string;
   /** Ordered list of barcode and/or AI-estimated ingredients in this meal. */
   ingredients: MealIngredient[];

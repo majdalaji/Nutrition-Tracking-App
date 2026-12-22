@@ -5,20 +5,23 @@ import {
   Camera,
   ChevronDown,
   Clock,
+  Loader2,
   Plus,
   ScanBarcode,
   Trash2,
   UtensilsCrossed,
 } from "lucide-react";
 
-import { formatMealTime } from "@/lib/nutrition";
+import { formatIngredientPortion, formatMealTime } from "@/lib/nutrition";
 import type { LoggedMeal } from "@/types/nutrition";
 
 /** Props for {@link LoggedMealsList}. */
 export interface LoggedMealsListProps {
   /** Meals saved for the currently selected date (sorted newest first). */
   meals: LoggedMeal[];
-  /** Deletes a saved meal by its ID. */
+  /** ID of a meal currently being deleted in Supabase, if any. */
+  deletingMealId?: string | null;
+  /** Deletes a saved meal by its UUID. */
   onDeleteMeal: (mealId: string) => void;
   /** Opens the Meal Builder view from the empty state CTA. */
   onStartMeal: () => void;
@@ -32,10 +35,12 @@ function fmt(val: number): string {
 /**
  * Collapsible list of meals logged on the selected date.
  * Each meal card expands inline to display its barcode and AI-estimated
- * ingredients along with gram weights, macros, and a two-tap delete control.
+ * ingredients along with dual-unit portions (`g` or `pcs`), macros, and a
+ * two-tap delete control.
  */
 export function LoggedMealsList({
   meals,
+  deletingMealId = null,
   onDeleteMeal,
   onStartMeal,
 }: LoggedMealsListProps) {
@@ -71,8 +76,8 @@ export function LoggedMealsList({
             No meals logged yet
           </p>
           <p className="mt-1 max-w-xs text-sm text-ink-secondary">
-            Combine barcode-scanned staples with AI food photo estimates in a
-            single meal.
+            Combine barcode-scanned staples with AI food photo estimates or
+            re-log a recent meal for this date.
           </p>
           <button
             id="empty-state-build-meal-btn"
@@ -81,7 +86,7 @@ export function LoggedMealsList({
             className="mt-5 inline-flex h-10 items-center gap-2 rounded-xl bg-emerald px-4 text-sm font-semibold text-white transition hover:bg-emerald-hover active:scale-[0.98]"
           >
             <Plus className="h-4 w-4" />
-            Build your first meal
+            Build a meal
           </button>
         </div>
       </section>
@@ -101,8 +106,11 @@ export function LoggedMealsList({
         {meals.map((meal) => {
           const isExpanded = expandedIds.has(meal.id);
           const hasBarcode = meal.ingredients.some((i) => i.source === "barcode");
-          const hasAiPhoto = meal.ingredients.some((i) => i.source === "ai-photo");
+          const hasAiPhoto = meal.ingredients.some(
+            (i) => i.source === "ai-photo"
+          );
           const isConfirmingDelete = confirmDeleteId === meal.id;
+          const isDeleting = deletingMealId === meal.id;
 
           return (
             <article
@@ -202,7 +210,9 @@ export function LoggedMealsList({
                             </span>
                           </div>
                           {item.brand && (
-                            <p className="text-xs text-ink-muted">{item.brand}</p>
+                            <p className="text-xs text-ink-muted">
+                              {item.brand}
+                            </p>
                           )}
                           {item.confidenceNote && (
                             <p className="mt-0.5 text-xs leading-snug text-ink-muted">
@@ -215,19 +225,19 @@ export function LoggedMealsList({
                           <p className="text-sm font-bold text-ink">
                             {item.calories} kcal{" "}
                             <span className="font-mono text-xs font-medium text-ink-muted">
-                              ({fmt(item.grams)}g)
+                              ({formatIngredientPortion(item)})
                             </span>
                           </p>
                           <p className="text-[11px] text-ink-secondary">
-                            <span className="text-protein font-medium">
+                            <span className="font-medium text-protein">
                               {fmt(item.protein_g)}P
                             </span>{" "}
                             ·{" "}
-                            <span className="text-carbs font-medium">
+                            <span className="font-medium text-carbs">
                               {fmt(item.carbs_g)}C
                             </span>{" "}
                             ·{" "}
-                            <span className="text-fat font-medium">
+                            <span className="font-medium text-fat">
                               {fmt(item.fat_g)}F
                             </span>
                           </p>
@@ -244,20 +254,25 @@ export function LoggedMealsList({
                         </span>
                         <button
                           type="button"
+                          disabled={isDeleting}
                           onClick={() => setConfirmDeleteId(null)}
-                          className="rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-semibold text-ink-secondary hover:text-ink"
+                          className="rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-semibold text-ink-secondary hover:text-ink disabled:opacity-50"
                         >
                           Cancel
                         </button>
                         <button
                           id={`meal-confirm-delete-${meal.id}`}
                           type="button"
+                          disabled={isDeleting}
                           onClick={() => {
                             setConfirmDeleteId(null);
                             onDeleteMeal(meal.id);
                           }}
-                          className="rounded-lg bg-danger px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-danger px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-60"
                         >
+                          {isDeleting && (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          )}
                           Delete
                         </button>
                       </>
@@ -265,10 +280,15 @@ export function LoggedMealsList({
                       <button
                         id={`meal-delete-${meal.id}`}
                         type="button"
+                        disabled={isDeleting}
                         onClick={() => setConfirmDeleteId(meal.id)}
-                        className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-ink-muted transition hover:bg-danger-soft hover:text-danger"
+                        className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-ink-muted transition hover:bg-danger-soft hover:text-danger disabled:opacity-50"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        {isDeleting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
                         Delete meal
                       </button>
                     )}

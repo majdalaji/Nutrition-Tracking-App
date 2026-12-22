@@ -1,6 +1,13 @@
 "use client";
 
-import { ChevronLeft, ChevronRight, Plus, SlidersHorizontal } from "lucide-react";
+import {
+  Calendar,
+  ChevronLeft,
+  ChevronRight,
+  History,
+  Plus,
+  SlidersHorizontal,
+} from "lucide-react";
 
 import { formatDateHeading } from "@/lib/nutrition";
 import type { DailySummary, MacroProgress } from "@/types/nutrition";
@@ -9,20 +16,28 @@ import type { DailySummary, MacroProgress } from "@/types/nutrition";
 export interface DailyDashboardProps {
   /** Active local date key (`YYYY-MM-DD`). */
   dateKey: string;
+  /** User's current local calendar date (`YYYY-MM-DD`) bounding the Date Picker. */
+  todayKey: string;
   /** True when `dateKey` matches the user's current local calendar date. */
   isToday: boolean;
   /** Aggregated consumed, remaining, excess, and progress percentages. */
   summary: DailySummary;
   /** Total number of meals logged on `dateKey`. */
   mealCount: number;
+  /** True while meals for the selected date are loading from Supabase. */
+  isLoadingDate?: boolean;
   /** Navigates backward/forward by `deltaDays` (`-1` or `+1`). */
   onShiftDate: (deltaDays: number) => void;
+  /** Sets the active date directly from the calendar Date Picker input. */
+  onSelectDate: (nextDateKey: string) => void;
   /** Jumps straight back to today's date key. */
   onJumpToday: () => void;
   /** Opens the editable Daily Macro Goals modal. */
   onEditGoals: () => void;
   /** Switches to the Hybrid "Build a Meal" workflow. */
   onStartMeal: () => void;
+  /** Opens the Meal Builder directly on the "Saved / Recent" meals tab. */
+  onOpenRecentMeals: () => void;
 }
 
 /** Formats gram readouts cleanly (integer if whole, 1 decimal otherwise). */
@@ -41,20 +56,26 @@ interface MacroBarConfig {
 }
 
 /**
- * Daily Summary Dashboard displaying an SVG calorie ring, date navigation,
- * and horizontal progress bars for Protein, Carbs, and Fat.
+ * Daily Summary Dashboard displaying a Date Picker for viewing/editing today or
+ * any past date, an SVG calorie ring, and horizontal progress bars for Protein,
+ * Carbs, and Fat.
  */
 export function DailyDashboard({
   dateKey,
+  todayKey,
   isToday,
   summary,
   mealCount,
+  isLoadingDate = false,
   onShiftDate,
+  onSelectDate,
   onJumpToday,
   onEditGoals,
   onStartMeal,
+  onOpenRecentMeals,
 }: DailyDashboardProps) {
   const { calories, protein_g, carbs_g, fat_g } = summary;
+  const isAtOrAfterToday = Boolean(todayKey && dateKey >= todayKey);
 
   // SVG circular progress ring geometry.
   const radius = 56;
@@ -90,44 +111,71 @@ export function DailyDashboard({
 
   return (
     <section aria-label="Daily nutrition summary" className="space-y-4">
-      {/* Date Navigation Strip */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
-          <button
-            id="date-prev-btn"
-            type="button"
-            onClick={() => onShiftDate(-1)}
-            aria-label="Previous day"
-            className="flex h-9 w-9 items-center justify-center rounded-full border border-border bg-surface text-ink-secondary transition hover:border-border-strong hover:text-ink active:scale-95"
-          >
-            <ChevronLeft className="h-4 w-4" />
-          </button>
+      {/* Date Navigation & Date Picker Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            <button
+              id="date-prev-btn"
+              type="button"
+              onClick={() => onShiftDate(-1)}
+              aria-label="Previous day"
+              className="flex h-9 w-9 items-center justify-center rounded-full border border-border bg-surface text-ink-secondary transition hover:border-border-strong hover:text-ink active:scale-95"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
 
-          <div className="px-1.5">
-            <h1 className="text-xl font-bold tracking-tight text-ink sm:text-2xl">
-              {formatDateHeading(dateKey)}
-            </h1>
-            <p className="text-xs font-medium text-ink-muted tabular-nums">
-              {dateKey} · {mealCount} {mealCount === 1 ? "meal" : "meals"} logged
-            </p>
+            <div className="px-1">
+              <h1 className="text-xl font-bold tracking-tight text-ink sm:text-2xl">
+                {formatDateHeading(dateKey)}
+              </h1>
+              <p className="text-xs font-medium text-ink-muted tabular-nums">
+                {isLoadingDate
+                  ? "Syncing date…"
+                  : `${dateKey} · ${mealCount} ${mealCount === 1 ? "meal" : "meals"} logged`}
+              </p>
+            </div>
+
+            <button
+              id="date-next-btn"
+              type="button"
+              disabled={isAtOrAfterToday}
+              onClick={() => onShiftDate(1)}
+              aria-label="Next day"
+              className="flex h-9 w-9 items-center justify-center rounded-full border border-border bg-surface text-ink-secondary transition hover:border-border-strong hover:text-ink active:scale-95 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <ChevronRight className="h-4 w-4" />
+            </button>
           </div>
 
-          <button
-            id="date-next-btn"
-            type="button"
-            onClick={() => onShiftDate(1)}
-            aria-label="Next day"
-            className="flex h-9 w-9 items-center justify-center rounded-full border border-border bg-surface text-ink-secondary transition hover:border-border-strong hover:text-ink active:scale-95"
+          {/* Native Calendar Date Picker */}
+          <label
+            htmlFor="dashboard-date-picker"
+            className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-surface px-3 text-xs font-semibold text-ink transition focus-within:border-emerald focus-within:ring-2 focus-within:ring-emerald/15 hover:border-border-strong"
           >
-            <ChevronRight className="h-4 w-4" />
-          </button>
+            <Calendar className="h-3.5 w-3.5 text-emerald" />
+            <span className="sr-only">Jump to date</span>
+            <input
+              id="dashboard-date-picker"
+              type="date"
+              value={dateKey}
+              max={todayKey || undefined}
+              onChange={(event) => {
+                const next = event.target.value;
+                if (/^\d{4}-\d{2}-\d{2}$/.test(next)) {
+                  onSelectDate(todayKey && next > todayKey ? todayKey : next);
+                }
+              }}
+              className="bg-transparent font-mono text-xs font-semibold text-ink outline-none"
+            />
+          </label>
 
           {!isToday && (
             <button
               id="date-jump-today-btn"
               type="button"
               onClick={onJumpToday}
-              className="ml-1 rounded-full bg-emerald-soft px-3 py-1.5 text-xs font-semibold text-emerald transition hover:bg-emerald/15"
+              className="rounded-full bg-emerald-soft px-3 py-1.5 text-xs font-semibold text-emerald transition hover:bg-emerald/15"
             >
               Today
             </button>
@@ -164,7 +212,9 @@ export function DailyDashboard({
                   fill="none"
                   stroke="currentColor"
                   strokeWidth="11"
-                  className={calories.isOver ? "text-danger-soft" : "text-surface-muted"}
+                  className={
+                    calories.isOver ? "text-danger-soft" : "text-surface-muted"
+                  }
                 />
                 <circle
                   cx="66"
@@ -210,15 +260,26 @@ export function DailyDashboard({
                 </p>
               </div>
 
-              <button
-                id="dashboard-build-meal-cta"
-                type="button"
-                onClick={onStartMeal}
-                className="inline-flex h-10 items-center justify-center gap-2 rounded-xl bg-emerald px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-hover active:scale-[0.98]"
-              >
-                <Plus className="h-4 w-4" />
-                Build a Meal
-              </button>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  id="dashboard-build-meal-cta"
+                  type="button"
+                  onClick={onStartMeal}
+                  className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-emerald px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-hover active:scale-[0.98]"
+                >
+                  <Plus className="h-4 w-4" />
+                  Build a Meal
+                </button>
+                <button
+                  id="dashboard-recent-meals-btn"
+                  type="button"
+                  onClick={onOpenRecentMeals}
+                  className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-border bg-surface-subtle px-3.5 text-xs font-bold text-ink transition hover:border-border-strong hover:bg-surface-muted active:scale-[0.98]"
+                >
+                  <History className="h-3.5 w-3.5 text-ink-secondary" />
+                  Recent
+                </button>
+              </div>
             </div>
           </div>
 

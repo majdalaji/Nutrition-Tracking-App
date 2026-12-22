@@ -1,8 +1,9 @@
 /**
  * Server-side client for the public Open Food Facts API v2.
  *
- * Fetches packaged product metadata and per-100g nutrition values for
- * EAN-8, UPC-A, EAN-13, and GTIN-14 barcodes.
+ * Fetches packaged product metadata, per-100g nutrition values, and
+ * serving size weights (`serving_quantity`) for EAN-8, UPC-A, EAN-13,
+ * and GTIN-14 barcodes.
  *
  * API docs: https://openfoodfacts.github.io/openfoodfacts-server/api/
  */
@@ -24,6 +25,8 @@ const REQUESTED_FIELDS = [
   "generic_name",
   "brands",
   "serving_size",
+  "serving_quantity",
+  "serving_quantity_unit",
   "quantity",
   "image_front_small_url",
   "nutriments",
@@ -31,6 +34,9 @@ const REQUESTED_FIELDS = [
 
 /** Conversion factor from kilojoules (kJ) to kilocalories (kcal). */
 const KJ_PER_KCAL = 4.184;
+
+/** Conversion factor from avoirdupois ounces (oz) to grams (g). */
+const GRAMS_PER_OUNCE = 28.3495;
 
 /** Descriptive User-Agent requested by Open Food Facts API guidelines. */
 const USER_AGENT = "MacroLens/1.0 (Personal Fitness Nutrition Tracker)";
@@ -46,6 +52,8 @@ interface OpenFoodFactsApiResponse {
     generic_name?: string;
     brands?: string;
     serving_size?: string;
+    serving_quantity?: number | string | null;
+    serving_quantity_unit?: string | null;
     quantity?: string;
     image_front_small_url?: string;
     nutriments?: Record<string, unknown>;
@@ -81,12 +89,75 @@ function parseNutrientNumber(value: unknown): number | null {
     return value;
   }
   if (typeof value === "string" && value.trim().length > 0) {
-    const parsed = Number(value);
+    const parsed = Number(value.replace(",", "."));
     if (Number.isFinite(parsed) && parsed >= 0) {
       return parsed;
     }
   }
   return null;
+}
+
+/** Converts a numeric value plus unit label into grams (or ml-equivalent). */
+function convertServingToGrams(amount: number, rawUnit?: string | null): number | null {
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const unit = (rawUnit ?? "g").trim().toLowerCase();
+
+  if (unit === "" || unit === "g" || unit === "gr" || unit === "gram" || unit === "grams" || unit === "ml") {
+    return roundMacro(amount);
+  }
+  if (unit === "kg" || unit === "l") {
+    return roundMacro(amount * 1000);
+  }
+  if (unit === "mg") {
+    return roundMacro(amount / 1000);
+  }
+  if (unit === "oz") {
+    return roundMacro(amount * GRAMS_PER_OUNCE);
+  }
+  return null;
+}
+
+/**
+ * Resolves a product's serving weight in grams from Open Food Facts metadata.
+ *
+ * Resolution order:
+ * 1. Explicit numeric `serving_quantity` converted via `serving_quantity_unit` (defaults to `g`).
+ * 2. Conservative regex fallback against `serving_size` (e.g. `"0.5 cup dry (40 g)"` or `"30g"`).
+ *
+ * Returns `undefined` when Open Food Facts does not provide a usable gram/ml serving size.
+ */
+export function parseServingQuantityGrams(
+  servingQuantity: unknown,
+  servingUnit?: string | null,
+  servingSize?: string | null
+): number | undefined {
+  const numeric = parseNutrientNumber(servingQuantity);
+  if (numeric !== null && numeric > 0) {
+    const converted = convertServingToGrams(numeric, servingUnit);
+    if (converted !== null && converted > 0) {
+      return converted;
+    }
+  }
+
+  if (typeof servingSize === "string" && servingSize.trim().length > 0) {
+    // Prefer parenthesized metric weights like "(40 g)" or "(100 ml)" first.
+    const parenMatch = servingSize.match(
+      /\(\s*(\d+(?:[.,]\d+)?)\s*(g|gr|grams?|ml|kg|l|mg|oz)\b\s*\)/i
+    );
+    const plainMatch =
+      parenMatch ??
+      servingSize.match(/(\d+(?:[.,]\d+)?)\s*(g|gr|grams?|ml|kg|l|mg|oz)\b/i);
+
+    if (plainMatch) {
+      const value = Number(plainMatch[1].replace(",", "."));
+      const converted = convertServingToGrams(value, plainMatch[2]);
+      if (converted !== null && converted > 0) {
+        return converted;
+      }
+    }
+  }
+
+  return undefined;
 }
 
 /** Validates an upstream image URL before forwarding it to the client. */
@@ -170,11 +241,19 @@ export async function fetchProductByBarcode(
     normalizeText(product.generic_name) ??
     `Packaged Item (${code})`;
 
+  const servingSizeText = normalizeText(product.serving_size);
+  const servingQuantityGrams = parseServingQuantityGrams(
+    product.serving_quantity,
+    product.serving_quantity_unit,
+    servingSizeText
+  );
+
   return {
     code: normalizeText(product.code) ?? code,
     productName,
     brand: normalizeText(product.brands),
-    servingSize: normalizeText(product.serving_size) ?? normalizeText(product.quantity),
+    servingSize: servingSizeText ?? normalizeText(product.quantity),
+    ...(servingQuantityGrams !== undefined ? { servingQuantityGrams } : {}),
     imageUrl: normalizeImageUrl(product.image_front_small_url),
     per100g: {
       calories: resolvedKcal !== null ? roundCalories(resolvedKcal) : 0,

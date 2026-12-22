@@ -1,15 +1,17 @@
 /**
- * Pure nutrition math, ingredient normalization, and local date helpers.
+ * Pure nutrition math, dual-unit (`g` / `pieces`) ingredient normalization,
+ * and local calendar date helpers.
  *
  * All proportional scaling derives from an immutable `per100g` density
- * snapshot so inline gram weight edits stay mathematically reversible
- * without compounding rounding errors.
+ * snapshot so inline gram weight, piece count, or weight-per-piece edits stay
+ * mathematically reversible without compounding rounding errors.
  */
 
 import type {
   AiFoodAnalysisItem,
   BarcodeProduct,
   DailySummary,
+  IngredientUnit,
   LoggedMeal,
   MacroGoals,
   MacroNutrients,
@@ -20,15 +22,35 @@ import type {
 /** Upper safety bound for a single ingredient weight input (10 kg). */
 export const MAX_INGREDIENT_GRAMS = 10_000;
 
+/** Upper safety bound for countable ingredient pieces. */
+export const MAX_INGREDIENT_PIECES = 1_000;
+
+/** Fallback weight per piece (g) when converting a gram-only item to pieces. */
+export const DEFAULT_GRAMS_PER_PIECE = 50;
+
+/** Options accepted by {@link createIngredientFromBarcode}. */
+export interface BarcodeIngredientOptions {
+  /** Active display unit (`"g"` default or `"pieces"`). */
+  unit?: IngredientUnit;
+  /** Quantity in the chosen `unit` (defaults to `100` for `"g"`, `1` for `"pieces"`). */
+  quantity?: number;
+  /** Weight of a single piece/serving in grams (defaults to product serving size). */
+  gramsPerPiece?: number;
+}
+
 /**
- * Generates a collision-resistant identifier using the Web Crypto API
- * with a deterministic timestamp/random fallback for restricted contexts.
+ * Generates an RFC 4122 v4 UUID using the Web Crypto API, with a compliant
+ * UUID fallback so PostgreSQL `uuid` primary keys always accept generated IDs.
  */
 export function generateId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
   }
-  return `ml-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (char) => {
+    const rand = (Math.random() * 16) | 0;
+    const value = char === "x" ? rand : (rand & 0x3) | 0x8;
+    return value.toString(16);
+  });
 }
 
 /**
@@ -61,6 +83,64 @@ export function roundMacro(value: number): number {
 }
 
 /**
+ * Rounds and bounds an ingredient quantity according to its unit.
+ * Uses 1 decimal place for grams (`[0, 10000]`) and 2 decimal places for
+ * pieces (`[0, 1000]`) so fractional counts like `0.5` or `1.25` stay clean.
+ */
+export function roundQuantity(value: number, unit: IngredientUnit): number {
+  const safe = toNonNegativeFinite(value);
+  if (unit === "pieces") {
+    return Math.min(MAX_INGREDIENT_PIECES, Math.round(safe * 100) / 100);
+  }
+  return Math.min(MAX_INGREDIENT_GRAMS, Math.round(safe * 10) / 10);
+}
+
+/**
+ * Computes the effective total portion weight in grams from a unit, quantity,
+ * and optional weight per piece.
+ */
+export function computeEffectiveGrams(
+  unit: IngredientUnit,
+  quantity: number,
+  gramsPerPiece?: number
+): number {
+  const safeQty = roundQuantity(quantity, unit);
+  if (unit === "pieces") {
+    const safeUnitWeight =
+      gramsPerPiece !== undefined && Number.isFinite(gramsPerPiece) && gramsPerPiece > 0
+        ? Math.min(MAX_INGREDIENT_GRAMS, gramsPerPiece)
+        : 0;
+    return Math.min(MAX_INGREDIENT_GRAMS, roundMacro(safeQty * safeUnitWeight));
+  }
+  return Math.min(MAX_INGREDIENT_GRAMS, roundMacro(safeQty));
+}
+
+/** Formats a numeric value without unnecessary trailing zeroes. */
+function formatCompactNumber(value: number): string {
+  if (Number.isInteger(value)) return String(value);
+  return String(Math.round(value * 100) / 100);
+}
+
+/**
+ * Formats an ingredient's portion cleanly for UI lists and pills.
+ *
+ * @example
+ * formatIngredientPortion({ unit: "pieces", quantity: 2, grams: 100, ... }) // "2 pcs · 100g"
+ * formatIngredientPortion({ unit: "pieces", quantity: 1, grams: 50, ... })  // "1 pc · 50g"
+ * formatIngredientPortion({ unit: "g", quantity: 165, grams: 165, ... })    // "165g"
+ */
+export function formatIngredientPortion(
+  ingredient: Pick<MealIngredient, "unit" | "quantity" | "grams">
+): string {
+  if (ingredient.unit === "pieces") {
+    const qtyLabel = formatCompactNumber(ingredient.quantity);
+    const unitLabel = ingredient.quantity === 1 ? "pc" : "pcs";
+    return `${qtyLabel} ${unitLabel} · ${formatCompactNumber(roundMacro(ingredient.grams))}g`;
+  }
+  return `${formatCompactNumber(roundMacro(ingredient.grams))}g`;
+}
+
+/**
  * Scales per-100g reference nutrition to a specific gram weight.
  *
  * Formula:
@@ -85,12 +165,12 @@ export function scaleMacrosForGrams(
 }
 
 /**
- * Converts a total portion's macros (e.g. an AI estimate for 165g of chicken)
+ * Converts a total portion's macros (e.g. an AI estimate for 2 eggs / 100g)
  * into a reusable per-100g density baseline.
  *
  * High precision (4 decimal places) is preserved internally so scaling back
- * to the original weight reproduces the exact original numbers and editing
- * weights repeatedly does not drift.
+ * to the original quantity reproduces the exact original numbers and editing
+ * quantities repeatedly does not drift.
  *
  * If `portionGrams` is non-positive or invalid, a safe divisor of `100` is used
  * to prevent division-by-zero or exploding nutrient densities.
@@ -114,30 +194,150 @@ export function derivePer100gFromPortion(
 }
 
 /**
+ * Safely normalizes an arbitrary persisted ingredient object (such as a row
+ * from `public.meals.items` JSONB or legacy local drafts missing `unit` and
+ * `quantity`) into a valid {@link MealIngredient}.
+ *
+ * Returns `null` when essential fields (`id`, `name`, `per100g`) are missing.
+ */
+export function normalizeMealIngredient(raw: unknown): MealIngredient | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Record<string, unknown>;
+
+  if (typeof candidate.id !== "string" || typeof candidate.name !== "string") {
+    return null;
+  }
+
+  const rawPer100g = candidate.per100g as Record<string, unknown> | undefined;
+  if (!rawPer100g || typeof rawPer100g !== "object") {
+    return null;
+  }
+
+  const per100g: MacroNutrients = {
+    calories: toNonNegativeFinite(Number(rawPer100g.calories)),
+    protein_g: toNonNegativeFinite(Number(rawPer100g.protein_g)),
+    carbs_g: toNonNegativeFinite(Number(rawPer100g.carbs_g)),
+    fat_g: toNonNegativeFinite(Number(rawPer100g.fat_g)),
+  };
+
+  const source = candidate.source === "ai-photo" ? "ai-photo" : "barcode";
+  const rawGrams = toNonNegativeFinite(Number(candidate.grams));
+  const rawGpp = Number(candidate.grams_per_piece);
+  const gramsPerPiece =
+    Number.isFinite(rawGpp) && rawGpp > 0
+      ? Math.min(MAX_INGREDIENT_GRAMS, roundMacro(rawGpp))
+      : undefined;
+
+  const unit: IngredientUnit =
+    candidate.unit === "pieces" && (gramsPerPiece !== undefined || rawGrams > 0)
+      ? "pieces"
+      : "g";
+
+  const rawQuantity = Number(candidate.quantity);
+  let resolvedGpp = gramsPerPiece;
+  let quantity: number;
+
+  if (unit === "pieces") {
+    quantity =
+      Number.isFinite(rawQuantity) && rawQuantity >= 0
+        ? roundQuantity(rawQuantity, "pieces")
+        : 1;
+    if (resolvedGpp === undefined) {
+      resolvedGpp =
+        quantity > 0 && rawGrams > 0
+          ? roundMacro(rawGrams / quantity)
+          : DEFAULT_GRAMS_PER_PIECE;
+    }
+  } else {
+    quantity =
+      Number.isFinite(rawQuantity) && rawQuantity >= 0
+        ? roundQuantity(rawQuantity, "g")
+        : roundQuantity(rawGrams, "g");
+  }
+
+  const grams = computeEffectiveGrams(unit, quantity, resolvedGpp);
+  const scaled = scaleMacrosForGrams(per100g, grams);
+
+  return {
+    id: candidate.id,
+    name: candidate.name.trim() || "Unnamed item",
+    source,
+    unit,
+    quantity,
+    ...(resolvedGpp !== undefined ? { grams_per_piece: resolvedGpp } : {}),
+    grams,
+    per100g,
+    ...scaled,
+    ...(typeof candidate.barcode === "string" ? { barcode: candidate.barcode } : {}),
+    ...(typeof candidate.brand === "string" ? { brand: candidate.brand } : {}),
+    ...(typeof candidate.imageUrl === "string" ? { imageUrl: candidate.imageUrl } : {}),
+    ...(typeof candidate.confidenceNote === "string"
+      ? { confidenceNote: candidate.confidenceNote }
+      : {}),
+  };
+}
+
+/**
+ * Clones a list of ingredients with fresh UUIDs while preserving every unit,
+ * piece count, `grams_per_piece`, `grams`, and `per100g` density baseline.
+ * Useful when re-logging or loading a Saved / Recent meal into the staging list.
+ */
+export function cloneIngredientsForStaging(
+  ingredients: readonly MealIngredient[]
+): MealIngredient[] {
+  return ingredients.map((item) => ({
+    ...item,
+    id: generateId(),
+    per100g: { ...item.per100g },
+  }));
+}
+
+/**
  * Normalizes a barcode-fetched {@link BarcodeProduct} into a unified
- * {@link MealIngredient} scaled to the user's consumed gram weight.
+ * {@link MealIngredient} scaled to the user's consumed grams or piece count.
+ *
+ * Accepts either a plain gram weight number (legacy convenience overload) or
+ * a {@link BarcodeIngredientOptions} object supporting `"g"` and `"pieces"`.
  */
 export function createIngredientFromBarcode(
   product: BarcodeProduct,
-  grams = 100
+  gramsOrOptions: number | BarcodeIngredientOptions = 100
 ): MealIngredient {
-  const safeGrams = Math.min(
-    MAX_INGREDIENT_GRAMS,
-    Math.round(toNonNegativeFinite(grams) * 10) / 10
-  );
+  const options: BarcodeIngredientOptions =
+    typeof gramsOrOptions === "number"
+      ? { unit: "g", quantity: gramsOrOptions }
+      : gramsOrOptions;
+
+  const rawGpp = options.gramsPerPiece ?? product.servingQuantityGrams;
+  const resolvedGpp =
+    rawGpp !== undefined && Number.isFinite(rawGpp) && rawGpp > 0
+      ? Math.min(MAX_INGREDIENT_GRAMS, roundMacro(rawGpp))
+      : undefined;
+
+  const unit: IngredientUnit = options.unit === "pieces" ? "pieces" : "g";
+  const effectiveGpp =
+    unit === "pieces" ? resolvedGpp ?? DEFAULT_GRAMS_PER_PIECE : resolvedGpp;
+
+  const defaultQty = unit === "pieces" ? 1 : 100;
+  const quantity = roundQuantity(options.quantity ?? defaultQty, unit);
+  const grams = computeEffectiveGrams(unit, quantity, effectiveGpp);
+
   const per100g: MacroNutrients = {
     calories: toNonNegativeFinite(product.per100g.calories),
     protein_g: toNonNegativeFinite(product.per100g.protein_g),
     carbs_g: toNonNegativeFinite(product.per100g.carbs_g),
     fat_g: toNonNegativeFinite(product.per100g.fat_g),
   };
-  const scaled = scaleMacrosForGrams(per100g, safeGrams);
+  const scaled = scaleMacrosForGrams(per100g, grams);
 
   return {
     id: generateId(),
     name: product.productName,
     source: "barcode",
-    grams: safeGrams,
+    unit,
+    quantity,
+    ...(effectiveGpp !== undefined ? { grams_per_piece: effectiveGpp } : {}),
+    grams,
     per100g,
     ...scaled,
     barcode: product.code,
@@ -148,29 +348,69 @@ export function createIngredientFromBarcode(
 
 /**
  * Normalizes an AI food photo item ({@link AiFoodAnalysisItem}) into the
- * unified {@link MealIngredient} shape while retaining an exact `per100g`
- * baseline for subsequent inline gram adjustments.
+ * unified {@link MealIngredient} shape while honoring piece counts when
+ * Gemini detects discrete countable foods (eggs, bread slices, bananas, etc.).
  */
 export function createIngredientFromAiItem(
   item: AiFoodAnalysisItem
 ): MealIngredient {
-  const safeGrams = Math.min(
-    MAX_INGREDIENT_GRAMS,
-    Math.max(1, Math.round(toNonNegativeFinite(item.estimated_grams)))
-  );
+  const unit: IngredientUnit = item.unit === "pieces" ? "pieces" : "g";
+
+  let quantity: number;
+  let gramsPerPiece: number | undefined;
+  let effectiveGrams: number;
+
+  if (unit === "pieces") {
+    quantity = Math.max(
+      0.25,
+      roundQuantity(item.quantity > 0 ? item.quantity : 1, "pieces")
+    );
+    const providedGpp = Number(item.estimated_grams_per_piece);
+    if (Number.isFinite(providedGpp) && providedGpp > 0) {
+      gramsPerPiece = Math.min(MAX_INGREDIENT_GRAMS, roundMacro(providedGpp));
+    } else if (Number.isFinite(item.estimated_grams) && item.estimated_grams > 0) {
+      gramsPerPiece = Math.min(
+        MAX_INGREDIENT_GRAMS,
+        Math.max(1, roundMacro(item.estimated_grams / quantity))
+      );
+    } else {
+      gramsPerPiece = DEFAULT_GRAMS_PER_PIECE;
+    }
+    effectiveGrams = Math.max(
+      1,
+      computeEffectiveGrams("pieces", quantity, gramsPerPiece)
+    );
+  } else {
+    const rawGrams =
+      Number.isFinite(item.estimated_grams) && item.estimated_grams > 0
+        ? item.estimated_grams
+        : Number.isFinite(item.quantity) && item.quantity > 0
+          ? item.quantity
+          : 100;
+    effectiveGrams = Math.min(MAX_INGREDIENT_GRAMS, Math.max(1, Math.round(rawGrams)));
+    quantity = effectiveGrams;
+    const providedGpp = Number(item.estimated_grams_per_piece);
+    if (Number.isFinite(providedGpp) && providedGpp > 0) {
+      gramsPerPiece = Math.min(MAX_INGREDIENT_GRAMS, roundMacro(providedGpp));
+    }
+  }
+
   const initialMacros: MacroNutrients = {
     calories: roundCalories(item.calories),
     protein_g: roundMacro(item.protein_g),
     carbs_g: roundMacro(item.carbs_g),
     fat_g: roundMacro(item.fat_g),
   };
-  const per100g = derivePer100gFromPortion(initialMacros, safeGrams);
+  const per100g = derivePer100gFromPortion(initialMacros, effectiveGrams);
 
   return {
     id: generateId(),
     name: item.name.trim() || "Estimated food item",
     source: "ai-photo",
-    grams: safeGrams,
+    unit,
+    quantity,
+    ...(gramsPerPiece !== undefined ? { grams_per_piece: gramsPerPiece } : {}),
+    grams: effectiveGrams,
     per100g,
     ...initialMacros,
     confidenceNote: item.confidence_note.trim() || undefined,
@@ -178,21 +418,128 @@ export function createIngredientFromAiItem(
 }
 
 /**
- * Returns a new {@link MealIngredient} with updated gram weight and
- * proportionally recalculated macros derived from `ingredient.per100g`.
+ * Returns a new {@link MealIngredient} with updated `quantity` (in its current
+ * {@link MealIngredient.unit}) and proportionally recalculated macros.
+ */
+export function updateIngredientQuantity(
+  ingredient: MealIngredient,
+  nextQuantity: number
+): MealIngredient {
+  const quantity = roundQuantity(nextQuantity, ingredient.unit);
+  const grams = computeEffectiveGrams(
+    ingredient.unit,
+    quantity,
+    ingredient.grams_per_piece
+  );
+  const scaled = scaleMacrosForGrams(ingredient.per100g, grams);
+
+  return {
+    ...ingredient,
+    quantity,
+    grams,
+    ...scaled,
+  };
+}
+
+/**
+ * Returns a new {@link MealIngredient} switched to `nextUnit` (`"g"` or `"pieces"`).
+ *
+ * - Switching `"pieces" -> "g"` preserves `grams_per_piece` and sets `quantity`
+ *   to the current effective gram weight so macros stay unchanged.
+ * - Switching `"g" -> "pieces"` reuses `grams_per_piece` if already set (computing
+ *   the equivalent piece count rounded to 2 decimals); otherwise initializes
+ *   `grams_per_piece` to the current gram weight (or `DEFAULT_GRAMS_PER_PIECE`
+ *   if zero) with `quantity = 1` so macros remain continuous until edited.
+ */
+export function updateIngredientUnit(
+  ingredient: MealIngredient,
+  nextUnit: IngredientUnit
+): MealIngredient {
+  if (ingredient.unit === nextUnit) {
+    return ingredient;
+  }
+
+  if (nextUnit === "g") {
+    const nextGrams = roundQuantity(ingredient.grams, "g");
+    const scaled = scaleMacrosForGrams(ingredient.per100g, nextGrams);
+    return {
+      ...ingredient,
+      unit: "g",
+      quantity: nextGrams,
+      grams: nextGrams,
+      ...scaled,
+    };
+  }
+
+  // Switching to "pieces"
+  const existingGpp =
+    ingredient.grams_per_piece !== undefined && ingredient.grams_per_piece > 0
+      ? ingredient.grams_per_piece
+      : undefined;
+
+  const gramsPerPiece =
+    existingGpp ??
+    (ingredient.grams > 0 ? roundMacro(ingredient.grams) : DEFAULT_GRAMS_PER_PIECE);
+
+  const quantity =
+    existingGpp !== undefined && ingredient.grams > 0
+      ? Math.max(0.25, roundQuantity(ingredient.grams / existingGpp, "pieces"))
+      : 1;
+
+  const grams = computeEffectiveGrams("pieces", quantity, gramsPerPiece);
+  const scaled = scaleMacrosForGrams(ingredient.per100g, grams);
+
+  return {
+    ...ingredient,
+    unit: "pieces",
+    quantity,
+    grams_per_piece: gramsPerPiece,
+    grams,
+    ...scaled,
+  };
+}
+
+/**
+ * Returns a new {@link MealIngredient} with an updated `grams_per_piece` value.
+ * When `unit === "pieces"`, effective `grams` and all macros recalculate immediately.
+ */
+export function updateIngredientGramsPerPiece(
+  ingredient: MealIngredient,
+  nextGramsPerPiece: number
+): MealIngredient {
+  const safeGpp = Math.min(
+    MAX_INGREDIENT_GRAMS,
+    roundMacro(toNonNegativeFinite(nextGramsPerPiece))
+  );
+  const grams =
+    ingredient.unit === "pieces"
+      ? computeEffectiveGrams("pieces", ingredient.quantity, safeGpp)
+      : ingredient.grams;
+  const scaled = scaleMacrosForGrams(ingredient.per100g, grams);
+
+  return {
+    ...ingredient,
+    grams_per_piece: safeGpp > 0 ? safeGpp : 0,
+    grams,
+    ...scaled,
+  };
+}
+
+/**
+ * Returns a new {@link MealIngredient} with updated gram weight in `"g"` mode
+ * and proportionally recalculated macros derived from `ingredient.per100g`.
  */
 export function updateIngredientGrams(
   ingredient: MealIngredient,
   nextGrams: number
 ): MealIngredient {
-  const clamped = Math.min(
-    MAX_INGREDIENT_GRAMS,
-    Math.round(toNonNegativeFinite(nextGrams) * 10) / 10
-  );
+  const clamped = roundQuantity(nextGrams, "g");
   const scaled = scaleMacrosForGrams(ingredient.per100g, clamped);
 
   return {
     ...ingredient,
+    unit: "g",
+    quantity: clamped,
     grams: clamped,
     ...scaled,
   };
@@ -243,7 +590,11 @@ function buildMacroProgress(
   const remaining = diff > 0 ? roundFn(diff) : 0;
   const excess = diff < 0 ? roundFn(Math.abs(diff)) : 0;
   const percent =
-    safeGoal > 0 ? Math.min(100, Math.round((safeConsumed / safeGoal) * 1000) / 10) : safeConsumed > 0 ? 100 : 0;
+    safeGoal > 0
+      ? Math.min(100, Math.round((safeConsumed / safeGoal) * 1000) / 10)
+      : safeConsumed > 0
+        ? 100
+        : 0;
 
   return {
     consumed: safeConsumed,

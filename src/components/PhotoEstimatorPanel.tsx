@@ -150,6 +150,13 @@ export function PhotoEstimatorPanel({
         payload = null;
       }
 
+      if (response.status === 401) {
+        setError(
+          "Your session expired. Please sign in again to analyze meal photos with Gemini AI."
+        );
+        return;
+      }
+
       if (!response.ok || !Array.isArray(payload?.items)) {
         const errorTitle = payload?.error ?? `Analysis failed (HTTP ${response.status}).`;
         const errorDetail = payload?.details;
@@ -169,7 +176,7 @@ export function PhotoEstimatorPanel({
       setResultMessage(
         `Added ${normalized.length} AI-estimated ${
           normalized.length === 1 ? "item" : "items"
-        } to Current Meal. Adjust any gram weight in the staging list.`
+        } to Current Meal. Adjust any gram weight or piece count in the staging list.`
       );
       setNotes("");
     } catch {

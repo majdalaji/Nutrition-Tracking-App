@@ -111,7 +111,7 @@ function GoalsModalContent({
               Daily Nutrition Goals
             </h2>
             <p className="mt-0.5 text-xs text-ink-secondary">
-              Stored locally in your browser repository and editable anytime.
+              Synced securely to your Supabase account and editable anytime.
             </p>
           </div>
           <button

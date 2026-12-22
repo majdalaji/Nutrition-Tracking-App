@@ -1,13 +1,16 @@
 /**
  * API Route: `POST /api/analyze-food`
  *
+ * Requires an active authenticated Supabase session (returns HTTP `401` when
+ * unauthenticated) to protect the server-side `GEMINI_API_KEY`.
+ *
  * Accepts either:
  * 1. `multipart/form-data` with an `image` file field (and optional `notes`), or
  * 2. `application/json` with `{ imageBase64, mimeType, notes }`.
  *
  * Validates MIME type and payload size on the server, invokes Gemini 2.5 Flash
  * with Structured Outputs via `@google/genai`, and returns strict JSON matching:
- * `{ "items": [{ "name", "estimated_grams", "calories", "protein_g", "carbs_g", "fat_g", "confidence_note" }] }`.
+ * `{ "items": [{ "name", "unit", "quantity", "estimated_grams_per_piece", "estimated_grams", "calories", "protein_g", "carbs_g", "fat_g", "confidence_note" }] }`.
  */
 
 import { NextRequest, NextResponse } from "next/server";
@@ -18,6 +21,8 @@ import {
   MAX_IMAGE_BYTES,
   analyzeFoodPhoto,
 } from "@/lib/gemini";
+import { SupabaseConfigError } from "@/lib/supabase/config";
+import { createClient } from "@/lib/supabase/server";
 import type { AiFoodAnalysisResponse, ApiErrorResponse } from "@/types/nutrition";
 
 /** Expected JSON request payload alternative to `multipart/form-data`. */
@@ -210,10 +215,49 @@ async function extractImageFromRequest(
 
 /**
  * Handles AI meal photo analysis requests via Gemini 2.5 Flash.
+ * Rejects unauthenticated requests with HTTP `401` before inspecting uploads
+ * or invoking Gemini.
  */
 export async function POST(
   request: NextRequest
 ): Promise<NextResponse<AiFoodAnalysisResponse | ApiErrorResponse>> {
+  try {
+    const supabase = await createClient();
+    const {
+      data: { user },
+      error: authError,
+    } = await supabase.auth.getUser();
+
+    if (authError || !user) {
+      return NextResponse.json(
+        {
+          error: "Authentication required.",
+          details: "Please sign in to analyze meal photos with Gemini AI.",
+        },
+        { status: 401 }
+      );
+    }
+  } catch (error) {
+    if (error instanceof SupabaseConfigError) {
+      return NextResponse.json(
+        {
+          error: "Supabase is not configured on the server.",
+          details:
+            "Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY in .env.local and restart the server.",
+        },
+        { status: 503 }
+      );
+    }
+    console.error("[api/analyze-food] Session verification failed:", error);
+    return NextResponse.json(
+      {
+        error: "Authentication required.",
+        details: "Please sign in again to analyze meal photos with Gemini AI.",
+      },
+      { status: 401 }
+    );
+  }
+
   const { data, errorResponse } = await extractImageFromRequest(request);
   if (errorResponse || !data) {
     return (

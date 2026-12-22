@@ -1,23 +1,27 @@
 # MacroLens
 
-A mobile-first **Next.js (App Router, TypeScript, Tailwind CSS)** web application for personal fitness meal and nutrition tracking. MacroLens pairs **exact packaged barcode nutrition** (via `html5-qrcode` + Open Food Facts API v2) with **AI food photo estimation** (via `@google/genai` + **Gemini 2.5 Flash** Structured Outputs), merging both inside a single editable meal-staging workflow.
+A mobile-first **Next.js 16 (App Router, TypeScript, Tailwind CSS)** web application for personal fitness meal and nutrition tracking. MacroLens combines **Supabase authentication & PostgreSQL cloud storage (with RLS)**, **exact packaged barcode nutrition** (via `html5-qrcode` + Open Food Facts API v2), and **AI food photo estimation** (via `@google/genai` + **Gemini 2.5 Flash** Structured Outputs), supporting both **grams (`g`)** and **pieces (`pcs`)** across every workflow.
 
 ---
 
 ## Features
 
-- **Hybrid "Build a Meal" Workflow**
-  - **Method A — Barcode Scanner (Exact Packaged Nutrition):** Scans EAN-13, EAN-8, UPC-A, UPC-E, and CODE-128 barcodes using the mobile rear camera via dynamically imported `html5-qrcode`, paired with a manual barcode fallback input and verified quick-test chips. Queries `GET /api/barcode/[code]`, prompts for consumed grams (default `100g`), and scales calories/macros dynamically.
-  - **Method B — AI Food Photo Estimator (Fresh & Unlabelled Foods):** Supports direct mobile camera capture (`capture="environment"`), gallery uploads, and desktop drag-and-drop. Automatically downscales large photos client-side (`1280px` max edge JPEG) and calls `POST /api/analyze-food` powered by **Gemini 2.5 Flash** with a sports-nutritionist system prompt and strict JSON `responseSchema`.
-- **Unified Editable Meal Staging (`MealIngredient`)**
-  - Barcode-scanned staples and AI-estimated items appear together in a single **Current Meal** tray backed by one shared TypeScript interface (`MealIngredient`).
-  - Inline gram weight editing (`-10g`, direct input, `+10g`) recalculates calories, protein, carbs, and fat proportionally from an immutable `per100g` density baseline—eliminating rounding drift even after repeated edits.
-- **Daily Summary Dashboard**
-  - Local-timezone date navigation (`YYYY-MM-DD` keys prevent UTC midnight rollover bugs).
-  - Calorie progress ring and horizontal macro progress bars (**Protein**, **Carbs**, **Fat**) showing consumed, remaining, and over-target deltas.
-  - Collapsible **Logged Meals** list with per-ingredient source badges, AI confidence notes, and two-tap delete confirmation.
-- **Repository Persistence Layer (`src/lib/storage.ts`)**
-  - Ships ready to run with `localStorage` via an async `NutritionRepository` interface so Supabase (or any SQL/REST backend) can be swapped in without modifying UI components.
+- **Supabase Auth & Cloud Sync (RLS-Protected)**
+  - Dedicated email + password **Login / Create Account** page (`/login`) with PKCE / email confirmation callback handling (`/auth/callback`).
+  - Protected dashboard (`/`) and Next.js 16 `src/proxy.ts` session refresh redirecting unauthenticated visitors to `/login`.
+  - Authenticated `POST /api/analyze-food` guard verifying active Supabase sessions before invoking Gemini, protecting your `GEMINI_API_KEY`.
+  - Row Level Security (RLS) on `public.user_goals` and `public.meals` so each user can only access their own rows.
+- **Dual-Unit Logging (`g` & `pcs`) Everywhere**
+  - Unified `MealIngredient` type includes `unit: "g" | "pieces"`, `quantity`, optional `grams_per_piece`, synchronized effective `grams`, and immutable `per100g` density baselines.
+  - **Barcode Scanner (Method A):** Reads `serving_quantity` / `serving_quantity_unit` (with `serving_size` fallback) from Open Food Facts to pre-fill `grams_per_piece`, lets users toggle between **Grams (`g`)** and **Pieces (`pcs`)**, and supports manually editing weight per piece when no serving size exists.
+  - **AI Food Photo Estimator (Method B):** Gemini 2.5 Flash detects countable items (eggs, bread slices, bananas, pancakes, etc.) and returns `unit`, `quantity`, and `estimated_grams_per_piece` alongside bulk items in grams.
+  - **Current Meal Staging Tray:** Every ingredient row features a live **`g` | `pcs`** toggle, stepper input, and inline weight-per-piece editor (in `pcs` mode) that updates calories, protein, carbs, and fat proportionally in real time.
+- **Date Picker & Historical Logs**
+  - Calendar **Date Picker** (`<input type="date">`), previous/next day buttons, and quick **Today** jump at the top of the dashboard to view, add, or delete meals for today or any past date (`logged_date`).
+- **Saved / Recent Meals Picker**
+  - Search previously logged meals directly from Supabase inside **Build a Meal → Saved** (or via **Recent** on the dashboard).
+  - **Log Again** inserts a fresh copy onto the active date immediately.
+  - **Load to Edit** clones the meal's saved ingredients (preserving exact `g` or `pieces` quantities and `grams_per_piece`) into the staging area with no re-scanning required.
 
 ---
 
@@ -26,55 +30,69 @@ A mobile-first **Next.js (App Router, TypeScript, Tailwind CSS)** web applicatio
 ```mermaid
 flowchart LR
     UI["Mobile-First React UI<br/>(MacroLensApp / MealBuilder)"]
+    PROXY["Next.js 16 Proxy<br/>(src/proxy.ts)"]
+    AUTH["Supabase Auth<br/>(@supabase/ssr)"]
+    DB["Supabase Postgres + RLS<br/>(user_goals, meals)"]
     BAR["GET /api/barcode/[code]<br/>(Route Handler)"]
-    AI["POST /api/analyze-food<br/>(Route Handler)"]
+    AI["POST /api/analyze-food<br/>(Auth-Guarded Route Handler)"]
     OFF["Open Food Facts<br/>API v2"]
     GEM["Gemini 2.5 Flash<br/>(@google/genai)"]
-    REPO["NutritionRepository<br/>(src/lib/storage.ts)"]
-    LS["localStorage<br/>(Swap for Supabase later)"]
 
+    PROXY -->|"Refresh session & guard /"| AUTH
+    UI -->|"Meals & Goals CRUD"| DB
     UI -->|"Scan or Manual EAN/UPC"| BAR
-    BAR -->|"Normalized per100g"| OFF
+    BAR -->|"Normalized per100g + serving_quantity"| OFF
     UI -->|"Compressed Food Photo"| AI
-    AI -->|"Structured JSON Output"| GEM
+    AI -->|"Verify session cookie"| AUTH
+    AI -->|"Structured JSON (g or pieces)"| GEM
     BAR -->|"MealIngredient (barcode)"| UI
     AI -->|"MealIngredient (ai-photo)"| UI
-    UI -->|"Async CRUD"| REPO
-    REPO --> LS
 ```
 
 ### Project Structure
 
 ```text
 macrolens/
-├── .env.example                          # Public env template (no real secrets)
-├── .gitignore                            # Excludes .env* while keeping !.env.example
-├── next.config.ts                        # Next.js 16 config & Open Food Facts image domain
+├── .env.example                            # Public env template (no real secrets)
+├── .gitignore                              # Excludes .env* while keeping !.env.example
+├── next.config.ts                          # Next.js 16 config & Open Food Facts image domain
+├── supabase/
+│   └── schema.sql                          # Idempotent SQL schema, indexes & RLS policies
 ├── src/
+│   ├── proxy.ts                            # Next.js 16 session refresh & auth redirect proxy
 │   ├── app/
 │   │   ├── api/
-│   │   │   ├── analyze-food/route.ts     # POST handler: Gemini 2.5 Flash Structured Outputs
-│   │   │   └── barcode/[code]/route.ts   # GET handler: Open Food Facts API v2 proxy
-│   │   ├── globals.css                   # Tailwind v4 design tokens & utility styles
-│   │   ├── layout.tsx                    # Fonts (Plus Jakarta Sans / JetBrains Mono) & metadata
-│   │   └── page.tsx                      # Entry route rendering MacroLensApp
+│   │   │   ├── analyze-food/route.ts       # Auth-guarded POST: Gemini Structured Outputs
+│   │   │   └── barcode/[code]/route.ts     # GET: Open Food Facts API v2 proxy
+│   │   ├── auth/callback/route.ts          # GET: PKCE code / OTP email confirmation handler
+│   │   ├── login/page.tsx                  # Public Sign In / Create Account page
+│   │   ├── globals.css                     # Tailwind v4 design tokens & utility styles
+│   │   ├── layout.tsx                      # Fonts (Plus Jakarta Sans / JetBrains Mono)
+│   │   └── page.tsx                        # Protected server entry (Suspense + getUser)
 │   ├── components/
-│   │   ├── BarcodeScannerPanel.tsx       # Method A: dynamic html5-qrcode + manual lookup
-│   │   ├── CurrentMealStagingList.tsx    # Unified editable meal tray with live totals
-│   │   ├── DailyDashboard.tsx            # Calorie ring, macro bars, and date switcher
-│   │   ├── GoalsModal.tsx                # Editable daily macro & calorie targets modal
-│   │   ├── LoggedMealsList.tsx           # Collapsible daily log with source badges
-│   │   ├── MacroLensApp.tsx              # Client shell, navigation, repository hydration
-│   │   ├── MealBuilder.tsx               # Method A/B segmented workflow & staging layout
-│   │   └── PhotoEstimatorPanel.tsx       # Method B: camera capture, upload & Gemini trigger
+│   │   ├── AuthForm.tsx                    # Email + password Sign In / Sign Up UI
+│   │   ├── BarcodeScannerPanel.tsx         # Method A: html5-qrcode + g/pcs serving pre-fill
+│   │   ├── CurrentMealStagingList.tsx      # Unified staging tray with live g/pcs editing
+│   │   ├── DailyDashboard.tsx              # Date Picker, calorie ring, macro bars & Recent CTA
+│   │   ├── GoalsModal.tsx                  # Supabase-synced daily macro targets modal
+│   │   ├── LoggedMealsList.tsx             # Collapsible log displaying g / pcs portions
+│   │   ├── MacroLensApp.tsx                # Authenticated client shell & Supabase state
+│   │   ├── MealBuilder.tsx                 # 3-tab workflow: Barcode / AI Photo / Saved
+│   │   ├── PhotoEstimatorPanel.tsx         # Method B: camera capture, upload & Gemini trigger
+│   │   └── SavedMealsPicker.tsx            # Searchable history with Log Again / Load to Edit
 │   ├── lib/
-│   │   ├── gemini.ts                     # @google/genai client, prompt, schema & validator
-│   │   ├── imageCompression.ts           # Client-side canvas resizing before upload
-│   │   ├── nutrition.ts                  # Pure macro scaling math & local date helpers
-│   │   ├── openFoodFacts.ts              # Barcode sanitization, fetch & kJ-to-kcal fallback
-│   │   └── storage.ts                    # NutritionRepository + LocalStorage adapter
+│   │   ├── supabase/
+│   │   │   ├── config.ts                   # Static env helpers & SupabaseConfigError
+│   │   │   ├── client.ts                   # Browser client (@supabase/ssr)
+│   │   │   ├── server.ts                   # Request-scoped server client (@supabase/ssr)
+│   │   │   └── proxy.ts                    # Session refresh & cookie/cache-header forwarding
+│   │   ├── gemini.ts                       # @google/genai prompt, g/pieces schema & parser
+│   │   ├── imageCompression.ts             # Client-side canvas resizing before upload
+│   │   ├── nutrition.ts                    # Pure g/pieces scaling math, cloning & date helpers
+│   │   ├── openFoodFacts.ts                # Barcode fetch + serving_quantity parser
+│   │   └── storage.ts                      # NutritionRepository backed by Supabase Postgres
 │   └── types/
-│       └── nutrition.ts                  # Strict shared TypeScript domain interfaces
+│       └── nutrition.ts                    # Strict shared TypeScript domain interfaces
 └── README.md
 ```
 
@@ -84,13 +102,13 @@ macrolens/
 
 | Layer | Technology |
 | --- | --- |
-| Framework | Next.js 16 (App Router, TypeScript strict mode) |
+| Framework | Next.js 16 (App Router, Cache Components, `proxy.ts`, TypeScript strict mode) |
 | Styling | Tailwind CSS v4 |
+| Authentication & DB | Supabase (`@supabase/ssr`, `@supabase/supabase-js`, PostgreSQL + RLS) |
 | Icons | `lucide-react` |
 | Barcode Scanning | `html5-qrcode` (dynamically imported client-side) |
 | Packaged Nutrition Data | Open Food Facts API v2 |
 | AI Vision Estimation | `@google/genai` + `gemini-2.5-flash` (Structured Outputs) |
-| Persistence | `localStorage` via async `NutritionRepository` abstraction |
 
 ---
 
@@ -100,14 +118,28 @@ macrolens/
 
 - **Node.js** `20+` (tested on Node `22`)
 - **npm** `10+`
-- A **Google Gemini API Key** (free tier available at [Google AI Studio](https://aistudio.google.com/apikey)) for Method B (Method A barcode scanning works without any API key)
+- A **Supabase** project (free tier works great)
+- A **Google Gemini API Key** (free tier available at [Google AI Studio](https://aistudio.google.com/apikey)) for Method B (Method A barcode scanning works without Gemini)
 
-### Installation
+### 1. Set Up Supabase Database (`supabase/schema.sql`)
+
+1. Open your project in the [Supabase Dashboard](https://supabase.com/dashboard).
+2. Navigate to **SQL Editor → New Query**.
+3. Copy the entire contents of [`supabase/schema.sql`](supabase/schema.sql) and paste it into the editor.
+4. Click **Run**. This idempotent script creates:
+   - `public.user_goals` (`user_id`, `calories`, `protein_g`, `carbs_g`, `fat_g`)
+   - `public.meals` (`id`, `user_id`, `meal_name`, `logged_date`, `items` JSONB, `total_calories`, `total_protein_g`, `total_carbs_g`, `total_fat_g`, `created_at`)
+   - Performance indexes on `(user_id, logged_date desc, created_at desc)` and `(user_id, created_at desc)`
+   - **Row Level Security (RLS)** policies (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) scoped strictly to `(select auth.uid()) = user_id` for `authenticated` users.
+5. (Optional for email confirmation links) Go to **Authentication → URL Configuration** and add `http://localhost:3000/auth/callback` (and your production URL `https://your-domain.com/auth/callback`) under **Redirect URLs**.
+   - Note: For instant sign-up during local development, you can disable **Confirm email** under **Authentication → Providers → Email**.
+
+### 2. Install & Configure Environment Variables
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/<your-username>/macrolens.git
-cd macrolens
+git clone https://github.com/<your-username>/Nutrition-Tracking-App.git
+cd Nutrition-Tracking-App
 
 # 2. Install dependencies
 npm install
@@ -116,19 +148,23 @@ npm install
 cp .env.example .env.local
 ```
 
-Open `.env.local` and set your Gemini API key:
+Open `.env.local` and fill in your credentials (find Supabase URL and anon/publishable key under **Project Settings → API**):
 
 ```dotenv
 GEMINI_API_KEY=your_actual_gemini_api_key
+NEXT_PUBLIC_SUPABASE_URL=https://your-project-ref.supabase.co
+NEXT_PUBLIC_SUPABASE_ANON_KEY=your_supabase_anon_or_publishable_key
 ```
 
-### Running Locally
+> **Note:** `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` is also supported as a fallback if you prefer Supabase's newer publishable key naming. Never prefix `GEMINI_API_KEY` with `NEXT_PUBLIC_`.
+
+### 3. Running Locally
 
 ```bash
 npm run dev
 ```
 
-Visit `http://localhost:3000`.
+Visit `http://localhost:3000` (unauthenticated visitors are redirected automatically to `/login`).
 
 ### Production Check
 
@@ -141,89 +177,73 @@ npm start
 
 ---
 
-## Testing Both Core Workflows
+## Testing Core Workflows
 
-### Testing Method A — Barcode Scanner & Open Food Facts Lookup
+### Authentication & Protected Routes
+
+- Visit `/` while signed out → redirects to `/login`.
+- Create an account (or sign in) with email + password on `/login`.
+- Send an unauthenticated request to `/api/analyze-food` → returns HTTP `401` JSON:
+
+```bash
+curl -i -X POST http://localhost:3000/api/analyze-food
+```
+
+### Method A — Barcode Scanner & Dual-Unit Serving Sizes
 
 1. Open **Build a Meal → Barcode**.
-2. **Camera flow (mobile / laptop with webcam):** Click **Open Camera Scanner**, grant camera permission, and frame an EAN-13 or UPC barcode. On mobile devices, browsers require **HTTPS** (or `http://localhost`) to access `navigator.mediaDevices.getUserMedia`.
-3. **Manual fallback flow:** Type a barcode into the input field or tap one of the built-in quick-test buttons:
-   - `0030000010402` — Quaker Old Fashioned Oats
-   - `7394376616228` — Oatly Barista Edition Oat Drink
-   - `3017620422003` — Nutella
-4. Enter your consumed weight in grams (e.g., `80g`), verify the live scaled macros update immediately, and click **Add to Current Meal**.
-
-You can also test the server route directly via `curl`:
+2. Scan with your camera or use a quick-test barcode:
+   - `0030000010402` — Quaker Old Fashioned Oats (`servingQuantityGrams: 40`)
+   - `7394376616228` — Oatly Barista Edition Oat Drink (`servingQuantityGrams: 100`)
+   - `3017620422003` — Nutella (no `serving_quantity` returned — lets you set weight/piece manually)
+3. Toggle between **Grams (`g`)** and **Pieces (`pcs`)**, adjust the count or editable **Weight per piece (g)**, and add it to **Current Meal**.
 
 ```bash
-# Valid product lookup (HTTP 200)
-curl -s http://localhost:3000/api/barcode/0030000010402 | jq
-
-# Invalid barcode format (HTTP 400)
-curl -i http://localhost:3000/api/barcode/not-a-barcode
-
-# Unknown barcode (HTTP 404)
-curl -i http://localhost:3000/api/barcode/0000000000000
+curl -s http://localhost:3000/api/barcode/0030000010402 | jq '.product | {productName, servingSize, servingQuantityGrams}'
 ```
 
-### Testing Method B — AI Food Photo Estimator
+### Method B — AI Food Photo Estimator (with Countable Items)
 
-1. Make sure `GEMINI_API_KEY` is configured in `.env.local` (or exported in your shell) and restart the server.
-   - MacroLens defaults to **`gemini-2.5-flash`** and automatically falls back to **`gemini-3.5-flash-lite`** (then `gemini-3-flash-preview`) if your API key returns HTTP 404 for the retired model. You can optionally pin a specific model via `GEMINI_MODEL` in `.env.local`.
-2. Open **Build a Meal → AI Food Photo**.
-3. Tap **Take Photo** on mobile, click **Upload Image**, or drag and drop a JPEG/PNG/WebP photo of a meal.
-4. Optionally add cooking context (e.g., `"Pan-seared in 1 tbsp olive oil, half portion rice"`).
-5. Click **Analyze with Gemini AI**. Each detected food item joins the **Current Meal** tray right alongside any barcode-scanned items.
-6. Edit any item's gram weight inline to verify proportional recalculation, delete unwanted items, enter a meal name, and click **Save Meal**.
+1. Ensure `GEMINI_API_KEY` is configured and you are signed in.
+2. Open **Build a Meal → AI Photo**, upload or snap a meal photo (e.g., 2 eggs, 2 toast slices, and avocado), and click **Analyze with Gemini AI**.
+3. Countable items arrive in `pieces` mode with `estimated_grams_per_piece`, while bulk items arrive in `g` mode.
+4. Use the **`g` | `pcs`** toggle, quantity stepper, or inline `Weight/pc` editor on any row to adjust portions (e.g., `2 eggs → 3 eggs`) and watch all macros recalculate in real time.
 
-You can also test `/api/analyze-food` directly via `curl`:
-
-```bash
-# Multipart upload (HTTP 200 with strict JSON { "items": [...] })
-curl -s -X POST http://localhost:3000/api/analyze-food \
-  -F "image=@/path/to/meal.jpg" \
-  -F "notes=Brushed with 1 tsp olive oil" | jq
-
-# Missing image field (HTTP 400)
-curl -i -X POST http://localhost:3000/api/analyze-food -F "notes=test"
-```
-
-Expected response shape:
+Expected response shape from `POST /api/analyze-food`:
 
 ```json
 {
   "items": [
     {
-      "name": "Grilled chicken breast",
-      "estimated_grams": 165,
-      "calories": 272,
-      "protein_g": 51.2,
-      "carbs_g": 0,
-      "fat_g": 6,
-      "confidence_note": "Estimated against standard 26 cm plate and fork; includes light grilling oil sheen."
+      "name": "Fried egg",
+      "unit": "pieces",
+      "quantity": 2,
+      "estimated_grams_per_piece": 50,
+      "estimated_grams": 100,
+      "calories": 184,
+      "protein_g": 12.6,
+      "carbs_g": 0.8,
+      "fat_g": 14.2,
+      "confidence_note": "Two medium fried eggs visible; includes ~4g light pan oil."
     }
   ]
 }
 ```
 
----
+### Date Picker & Saved / Recent Meals
 
-## Swapping `localStorage` for Supabase
-
-All persistence is isolated behind `NutritionRepository` in [`src/lib/storage.ts`](src/lib/storage.ts):
-
-1. Create `meals`, `meal_ingredients`, and `user_macro_goals` tables in Supabase with Row-Level Security (RLS) scoped to `auth.uid()`.
-2. Implement `class SupabaseNutritionRepository implements NutritionRepository` covering the same async methods (`getAllMeals`, `getMealsByDate`, `saveMeal`, `deleteMeal`, `getDailyGoals`, `saveDailyGoals`, `getDraftIngredients`, `saveDraftIngredients`, `clearDraftIngredients`).
-3. Swap the exported `nutritionStorage` singleton at the bottom of `src/lib/storage.ts`. No React component changes are required.
+1. Use the calendar **Date Picker** (or `<` / `>` / `Today` buttons) at the top of the dashboard to view, add, or delete meals for any past date (`logged_date`).
+2. Click **Build a Meal → Saved** (or **Recent** on the dashboard) to search previous meals stored in Supabase:
+   - **Log Again** creates a new copy on the currently selected date.
+   - **Load to Edit** copies all ingredients (preserving `g` / `pieces` quantities and `grams_per_piece`) into the **Current Meal** staging list.
 
 ---
 
 ## Security Notes
 
-- **Server-Only API Keys:** `GEMINI_API_KEY` is read exclusively inside server-side modules (`src/lib/gemini.ts`). It is **never** prefixed with `NEXT_PUBLIC_` and never sent to client bundles.
-- **Git Secret Hygiene:** `.gitignore` ignores `.env*` files while explicitly allowing `!.env.example`. Always verify `git status` before pushing.
-- **Upload Validation:** `POST /api/analyze-food` validates content type, enforces an allowlist of image MIME types (`jpeg`, `png`, `webp`, `heic`, `heif`), caps payloads at **6 MB**, and truncates optional user context notes to `300` characters.
-- **Safe Error Handling:** API routes return structured user-facing error messages without exposing stack traces, upstream tokens, or raw environment details.
-- **Barcode Input Validation:** `GET /api/barcode/[code]` strips whitespace/hyphens and strictly allows 8–14 ASCII digits before constructing the Open Food Facts URL.
-- **Production Deployment Tip:** If deploying publicly on the internet, add authentication and rate limiting (e.g., Upstash Redis / Vercel WAF) to `POST /api/analyze-food` to protect your Gemini API quota.
+- **Server-Only API Keys:** `GEMINI_API_KEY` is read exclusively in `src/lib/gemini.ts` and is never exposed to client bundles.
+- **Session-Protected AI Endpoint:** `POST /api/analyze-food` checks `supabase.auth.getUser()` before reading uploads or invoking Gemini, returning HTTP `401` to unauthenticated callers.
+- **Row Level Security:** Both `public.user_goals` and `public.meals` enforce per-user RLS policies matching `(select auth.uid()) = user_id`.
+- **Safe Redirects & Cookie Forwarding:** `/auth/callback` and `/login` validate `next` parameters to allow only same-origin relative paths, and `src/lib/supabase/proxy.ts` preserves Supabase auth cookies and anti-caching headers on every response.
+- **Git Secret Hygiene:** `.gitignore` excludes `.env*` while keeping `!.env.example`. Always verify `git status` before pushing.
 - **Nutritional Disclaimer:** AI photo estimates are approximations intended for convenient personal tracking—always verify portions and allergies against exact labels when precision matters.

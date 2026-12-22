@@ -1,22 +1,48 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { CheckCircle2, LayoutDashboard, Leaf, PlusCircle } from "lucide-react";
+import { useRouter } from "next/navigation";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  LayoutDashboard,
+  Leaf,
+  LogOut,
+  PlusCircle,
+  X,
+} from "lucide-react";
 
 import { DailyDashboard } from "@/components/DailyDashboard";
 import { GoalsModal } from "@/components/GoalsModal";
 import { LoggedMealsList } from "@/components/LoggedMealsList";
-import { MealBuilder } from "@/components/MealBuilder";
+import { MealBuilder, type BuilderMethod } from "@/components/MealBuilder";
 import {
+  cloneIngredientsForStaging,
   computeDailySummary,
   generateId,
   getLocalDateKey,
   shiftDateKey,
   sumMacros,
-  updateIngredientGrams,
+  updateIngredientGramsPerPiece,
+  updateIngredientQuantity,
+  updateIngredientUnit,
 } from "@/lib/nutrition";
 import { DEFAULT_MACRO_GOALS, nutritionStorage } from "@/lib/storage";
-import type { LoggedMeal, MacroGoals, MealIngredient } from "@/types/nutrition";
+import { createClient } from "@/lib/supabase/client";
+import type {
+  IngredientUnit,
+  LoggedMeal,
+  MacroGoals,
+  MealIngredient,
+} from "@/types/nutrition";
+
+/** Props for {@link MacroLensApp}. */
+export interface MacroLensAppProps {
+  /** Authenticated Supabase user UUID (used for user-scoped draft keys). */
+  userId: string;
+  /** Authenticated user email displayed in the top bar. */
+  userEmail: string;
+}
 
 /** Active top-level view tab. */
 type AppView = "today" | "builder";
@@ -30,51 +56,153 @@ function inferDefaultMealName(): string {
   return "Snack";
 }
 
+/** Extracts a user-friendly error message from an unknown thrown value. */
+function toErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message.trim().length > 0) {
+    return error.message;
+  }
+  return fallback;
+}
+
 /**
- * Root client shell for MacroLens.
+ * Root authenticated client shell for MacroLens.
  *
- * Manages repository hydration (`nutritionStorage`), daily date navigation,
- * unified staging state, modal dialogs, and ephemeral toast feedback while
- * remaining 100% responsive across mobile bottom-tab and desktop top-bar layouts.
+ * Hydrates goals, per-date meal logs, and Saved / Recent meal history from
+ * Supabase PostgreSQL (`public.user_goals` and `public.meals`), manages
+ * unified dual-unit (`g` / `pcs`) staging state, handles sign-out, and
+ * surfaces clear error banners on any cloud sync failure.
  */
-export function MacroLensApp() {
+export function MacroLensApp({ userId, userEmail }: MacroLensAppProps) {
+  const router = useRouter();
+
   const [hydrated, setHydrated] = useState(false);
   const [activeView, setActiveView] = useState<AppView>("today");
+  const [builderInitialMethod, setBuilderInitialMethod] =
+    useState<BuilderMethod>("barcode");
+  const [builderMountKey, setBuilderMountKey] = useState(0);
+
   const [todayKey, setTodayKey] = useState<string>("");
   const [dateKey, setDateKey] = useState<string>("");
 
-  const [meals, setMeals] = useState<LoggedMeal[]>([]);
+  const [mealsForDate, setMealsForDate] = useState<LoggedMeal[]>([]);
+  const [recentMeals, setRecentMeals] = useState<LoggedMeal[]>([]);
   const [goals, setGoals] = useState<MacroGoals>(DEFAULT_MACRO_GOALS);
   const [stagedItems, setStagedItems] = useState<MealIngredient[]>([]);
   const [mealName, setMealName] = useState<string>("Lunch");
-  const [isGoalsOpen, setIsGoalsOpen] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
 
-  // Hydrate initial state and local calendar date after mount
-  // (avoids SSR timezone mismatch and satisfies Next.js 16 prerendering).
+  const [isLoadingDate, setIsLoadingDate] = useState(false);
+  const [isSavingMeal, setIsSavingMeal] = useState(false);
+  const [loggingMealId, setLoggingMealId] = useState<string | null>(null);
+  const [deletingMealId, setDeletingMealId] = useState<string | null>(null);
+  const [isGoalsOpen, setIsGoalsOpen] = useState(false);
+  const [isSigningOut, setIsSigningOut] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  // Listen for auth session sign-outs across tabs and redirect cleanly.
+  useEffect(() => {
+    const supabase = createClient();
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event) => {
+      if (event === "SIGNED_OUT") {
+        router.replace("/login");
+        router.refresh();
+      }
+    });
+    return () => {
+      subscription.unsubscribe();
+    };
+  }, [router]);
+
+  // Initial hydration from Supabase (goals, today's meals, recent meals) + local draft.
   useEffect(() => {
     let active = true;
     const hydrate = async () => {
       const localToday = getLocalDateKey();
-      const [loadedMeals, loadedGoals, loadedDraft] = await Promise.all([
-        nutritionStorage.getAllMeals(),
-        nutritionStorage.getDailyGoals(),
-        nutritionStorage.getDraftIngredients(),
-      ]);
-      if (!active) return;
       setTodayKey(localToday);
       setDateKey(localToday);
-      setMeals(loadedMeals);
-      setGoals(loadedGoals);
-      setStagedItems(loadedDraft);
       setMealName(inferDefaultMealName());
+
+      const [goalsRes, todayMealsRes, recentRes, draftRes] =
+        await Promise.allSettled([
+          nutritionStorage.getDailyGoals(),
+          nutritionStorage.getMealsByDate(localToday),
+          nutritionStorage.getRecentMeals(50),
+          nutritionStorage.getDraftIngredients(userId),
+        ]);
+
+      if (!active) return;
+
+      const errors: string[] = [];
+
+      if (goalsRes.status === "fulfilled") {
+        setGoals(goalsRes.value);
+      } else {
+        errors.push(
+          toErrorMessage(goalsRes.reason, "Failed to load daily goals.")
+        );
+      }
+
+      if (todayMealsRes.status === "fulfilled") {
+        setMealsForDate(todayMealsRes.value);
+      } else {
+        errors.push(
+          toErrorMessage(todayMealsRes.reason, "Failed to load today's meals.")
+        );
+      }
+
+      if (recentRes.status === "fulfilled") {
+        setRecentMeals(recentRes.value);
+      } else {
+        errors.push(
+          toErrorMessage(recentRes.reason, "Failed to load recent meals.")
+        );
+      }
+
+      if (draftRes.status === "fulfilled") {
+        setStagedItems(draftRes.value);
+      }
+
+      if (errors.length > 0) {
+        setSyncError(errors[0]);
+      }
+
       setHydrated(true);
     };
+
     void hydrate();
     return () => {
       active = false;
     };
-  }, []);
+  }, [userId]);
+
+  // Re-query meals from Supabase whenever the user picks a different date.
+  useEffect(() => {
+    if (!hydrated || !dateKey) return;
+    let active = true;
+
+    const loadDateMeals = async () => {
+      setIsLoadingDate(true);
+      try {
+        const loaded = await nutritionStorage.getMealsByDate(dateKey);
+        if (!active) return;
+        setMealsForDate(loaded);
+      } catch (error) {
+        if (!active) return;
+        setSyncError(
+          toErrorMessage(error, `Could not load meals for ${dateKey}.`)
+        );
+      } finally {
+        if (active) setIsLoadingDate(false);
+      }
+    };
+
+    void loadDateMeals();
+    return () => {
+      active = false;
+    };
+  }, [hydrated, dateKey]);
 
   // Auto-dismiss transient toast confirmations.
   useEffect(() => {
@@ -87,20 +215,34 @@ export function MacroLensApp() {
     setToast(message);
   };
 
-  const mealsForDate = useMemo(
-    () => meals.filter((meal) => meal.dateKey === dateKey),
-    [meals, dateKey]
-  );
+  const openBuilder = (method: BuilderMethod = "barcode") => {
+    setBuilderInitialMethod(method);
+    setBuilderMountKey((prev) => prev + 1);
+    setActiveView("builder");
+  };
 
   const summary = useMemo(
     () => computeDailySummary(mealsForDate, goals),
     [mealsForDate, goals]
   );
 
+  const handleSelectDate = (nextDateKey: string) => {
+    const clamped = todayKey && nextDateKey > todayKey ? todayKey : nextDateKey;
+    setDateKey(clamped);
+  };
+
+  const handleShiftDate = (delta: number) => {
+    setDateKey((prev) => {
+      const shifted = shiftDateKey(prev, delta);
+      if (todayKey && shifted > todayKey) return todayKey;
+      return shifted;
+    });
+  };
+
   const handleAddIngredients = (incoming: MealIngredient[]) => {
     setStagedItems((prev) => {
       const next = [...prev, ...incoming];
-      void nutritionStorage.saveDraftIngredients(next);
+      void nutritionStorage.saveDraftIngredients(next, userId);
       return next;
     });
     if (incoming.length === 1) {
@@ -108,12 +250,37 @@ export function MacroLensApp() {
     }
   };
 
-  const handleUpdateStagedGrams = (id: string, grams: number) => {
+  const handleUpdateStagedQuantity = (id: string, quantity: number) => {
     setStagedItems((prev) => {
       const next = prev.map((item) =>
-        item.id === id ? updateIngredientGrams(item, grams) : item
+        item.id === id ? updateIngredientQuantity(item, quantity) : item
       );
-      void nutritionStorage.saveDraftIngredients(next);
+      void nutritionStorage.saveDraftIngredients(next, userId);
+      return next;
+    });
+  };
+
+  const handleUpdateStagedUnit = (id: string, unit: IngredientUnit) => {
+    setStagedItems((prev) => {
+      const next = prev.map((item) =>
+        item.id === id ? updateIngredientUnit(item, unit) : item
+      );
+      void nutritionStorage.saveDraftIngredients(next, userId);
+      return next;
+    });
+  };
+
+  const handleUpdateStagedGramsPerPiece = (
+    id: string,
+    gramsPerPiece: number
+  ) => {
+    setStagedItems((prev) => {
+      const next = prev.map((item) =>
+        item.id === id
+          ? updateIngredientGramsPerPiece(item, gramsPerPiece)
+          : item
+      );
+      void nutritionStorage.saveDraftIngredients(next, userId);
       return next;
     });
   };
@@ -121,18 +288,21 @@ export function MacroLensApp() {
   const handleRemoveStagedItem = (id: string) => {
     setStagedItems((prev) => {
       const next = prev.filter((item) => item.id !== id);
-      void nutritionStorage.saveDraftIngredients(next);
+      void nutritionStorage.saveDraftIngredients(next, userId);
       return next;
     });
   };
 
   const handleClearStaged = () => {
     setStagedItems([]);
-    void nutritionStorage.clearDraftIngredients();
+    void nutritionStorage.clearDraftIngredients(userId);
   };
 
-  const handleSaveMeal = () => {
-    if (stagedItems.length === 0) return;
+  const handleSaveMeal = async () => {
+    if (stagedItems.length === 0 || isSavingMeal) return;
+
+    setSyncError(null);
+    setIsSavingMeal(true);
 
     const finalName = mealName.trim() || inferDefaultMealName();
     const newMeal: LoggedMeal = {
@@ -144,42 +314,138 @@ export function MacroLensApp() {
       totals: sumMacros(stagedItems),
     };
 
-    void nutritionStorage.saveMeal(newMeal).then(() => {
-      setMeals((prev) => [newMeal, ...prev]);
+    try {
+      const saved = await nutritionStorage.saveMeal(newMeal);
+      setMealsForDate((prev) =>
+        saved.dateKey === dateKey ? [saved, ...prev] : prev
+      );
+      setRecentMeals((prev) => [
+        saved,
+        ...prev.filter((item) => item.id !== saved.id),
+      ].slice(0, 50));
       setStagedItems([]);
-      void nutritionStorage.clearDraftIngredients();
+      void nutritionStorage.clearDraftIngredients(userId);
       setMealName(inferDefaultMealName());
       setActiveView("today");
       showToast(
-        `Saved "${newMeal.name}" (${newMeal.totals.calories.toLocaleString()} kcal).`
+        `Saved "${saved.name}" (${saved.totals.calories.toLocaleString()} kcal).`
       );
-    });
+    } catch (error) {
+      setSyncError(
+        toErrorMessage(error, "Could not save your meal to Supabase.")
+      );
+    } finally {
+      setIsSavingMeal(false);
+    }
   };
 
-  const handleDeleteMeal = (mealId: string) => {
-    void nutritionStorage.deleteMeal(mealId).then(() => {
-      setMeals((prev) => prev.filter((meal) => meal.id !== mealId));
+  const handleLogMealAgain = async (sourceMeal: LoggedMeal) => {
+    if (loggingMealId !== null) return;
+
+    setSyncError(null);
+    setLoggingMealId(sourceMeal.id);
+
+    const clonedIngredients = cloneIngredientsForStaging(sourceMeal.ingredients);
+    const clonedMeal: LoggedMeal = {
+      id: generateId(),
+      name: sourceMeal.name,
+      dateKey,
+      createdAt: new Date().toISOString(),
+      ingredients: clonedIngredients,
+      totals: sumMacros(clonedIngredients),
+    };
+
+    try {
+      const saved = await nutritionStorage.saveMeal(clonedMeal);
+      setMealsForDate((prev) =>
+        saved.dateKey === dateKey ? [saved, ...prev] : prev
+      );
+      setRecentMeals((prev) => [
+        saved,
+        ...prev.filter((item) => item.id !== saved.id),
+      ].slice(0, 50));
+      setActiveView("today");
+      showToast(
+        `Logged "${saved.name}" again (${saved.totals.calories.toLocaleString()} kcal).`
+      );
+    } catch (error) {
+      setSyncError(
+        toErrorMessage(error, "Could not re-log that meal right now.")
+      );
+    } finally {
+      setLoggingMealId(null);
+    }
+  };
+
+  const handleLoadMealToEdit = (sourceMeal: LoggedMeal) => {
+    const clonedIngredients = cloneIngredientsForStaging(sourceMeal.ingredients);
+    setStagedItems(clonedIngredients);
+    void nutritionStorage.saveDraftIngredients(clonedIngredients, userId);
+    setMealName(sourceMeal.name);
+    setActiveView("builder");
+    showToast(
+      `Loaded "${sourceMeal.name}" into Current Meal. Edit quantities and save.`
+    );
+  };
+
+  const handleDeleteMeal = async (mealId: string) => {
+    if (deletingMealId !== null) return;
+
+    setSyncError(null);
+    setDeletingMealId(mealId);
+
+    try {
+      await nutritionStorage.deleteMeal(mealId);
+      setMealsForDate((prev) => prev.filter((meal) => meal.id !== mealId));
+      setRecentMeals((prev) => prev.filter((meal) => meal.id !== mealId));
       showToast("Meal deleted.");
-    });
+    } catch (error) {
+      setSyncError(
+        toErrorMessage(error, "Could not delete meal from Supabase.")
+      );
+    } finally {
+      setDeletingMealId(null);
+    }
   };
 
-  const handleSaveGoals = (nextGoals: MacroGoals) => {
-    void nutritionStorage.saveDailyGoals(nextGoals).then((saved) => {
+  const handleSaveGoals = async (nextGoals: MacroGoals) => {
+    setSyncError(null);
+    try {
+      const saved = await nutritionStorage.saveDailyGoals(nextGoals);
       setGoals(saved);
       showToast("Daily macro goals updated.");
-    });
+    } catch (error) {
+      setSyncError(
+        toErrorMessage(error, "Could not save your daily goals.")
+      );
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (isSigningOut) return;
+    setIsSigningOut(true);
+    try {
+      const supabase = createClient();
+      await supabase.auth.signOut();
+      await nutritionStorage.clearDraftIngredients(userId);
+      router.replace("/login");
+      router.refresh();
+    } catch (error) {
+      setSyncError(toErrorMessage(error, "Could not sign out right now."));
+      setIsSigningOut(false);
+    }
   };
 
   return (
     <div className="flex min-h-screen flex-col bg-canvas">
       {/* Top App Bar */}
       <header className="sticky top-0 z-30 border-b border-border bg-canvas/90 backdrop-blur-md">
-        <div className="mx-auto flex h-15 w-full max-w-5xl items-center justify-between gap-4 px-4 sm:px-6">
+        <div className="mx-auto flex h-15 w-full max-w-5xl items-center justify-between gap-3 px-4 sm:px-6">
           <button
             id="brand-home-btn"
             type="button"
             onClick={() => setActiveView("today")}
-            className="flex items-center gap-2.5 text-left"
+            className="flex shrink-0 items-center gap-2.5 text-left"
           >
             <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald text-white shadow-sm">
               <Leaf className="h-4 w-4" />
@@ -210,12 +476,12 @@ export function MacroLensApp() {
               }`}
             >
               <LayoutDashboard className="h-3.5 w-3.5" />
-              Today
+              Dashboard
             </button>
             <button
               id="nav-desktop-builder"
               type="button"
-              onClick={() => setActiveView("builder")}
+              onClick={() => openBuilder("barcode")}
               className={`inline-flex h-8 items-center gap-1.5 rounded-full px-4 text-xs font-bold transition ${
                 activeView === "builder"
                   ? "bg-emerald text-white"
@@ -237,11 +503,52 @@ export function MacroLensApp() {
               )}
             </button>
           </nav>
+
+          {/* Account Pill & Sign Out */}
+          <div className="flex min-w-0 items-center gap-2">
+            {userEmail && (
+              <span
+                title={userEmail}
+                className="hidden max-w-[160px] truncate rounded-full bg-surface-muted px-3 py-1.5 text-[11px] font-semibold text-ink-secondary md:inline-block"
+              >
+                {userEmail}
+              </span>
+            )}
+            <button
+              id="header-signout-btn"
+              type="button"
+              disabled={isSigningOut}
+              onClick={() => void handleSignOut()}
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-border bg-surface px-3 text-xs font-semibold text-ink-secondary transition hover:border-border-strong hover:text-ink active:scale-95 disabled:opacity-50"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>{isSigningOut ? "Signing out…" : "Sign out"}</span>
+            </button>
+          </div>
         </div>
       </header>
 
       {/* Main Content */}
       <main className="mx-auto w-full max-w-5xl flex-1 px-4 pb-28 pt-5 sm:px-6 sm:pb-12 sm:pt-7">
+        {/* Global Supabase Sync Error Banner */}
+        {syncError && (
+          <div
+            role="alert"
+            className="animate-enter mb-4 flex items-start gap-2.5 rounded-2xl border border-danger/20 bg-danger-soft px-4 py-3 text-xs font-medium leading-relaxed text-danger"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span className="flex-1">{syncError}</span>
+            <button
+              type="button"
+              aria-label="Dismiss error"
+              onClick={() => setSyncError(null)}
+              className="rounded-full p-0.5 hover:bg-danger/10"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
         {!hydrated ? (
           <div className="space-y-4">
             <div className="h-10 w-44 animate-pulse rounded-xl bg-surface-muted" />
@@ -252,33 +559,46 @@ export function MacroLensApp() {
           <div className="space-y-6">
             <DailyDashboard
               dateKey={dateKey}
+              todayKey={todayKey}
               isToday={dateKey === todayKey}
               summary={summary}
               mealCount={mealsForDate.length}
-              onShiftDate={(delta) =>
-                setDateKey((prev) => shiftDateKey(prev, delta))
-              }
+              isLoadingDate={isLoadingDate}
+              onShiftDate={handleShiftDate}
+              onSelectDate={handleSelectDate}
               onJumpToday={() => setDateKey(todayKey)}
               onEditGoals={() => setIsGoalsOpen(true)}
-              onStartMeal={() => setActiveView("builder")}
+              onStartMeal={() => openBuilder("barcode")}
+              onOpenRecentMeals={() => openBuilder("recent")}
             />
             <LoggedMealsList
               meals={mealsForDate}
-              onDeleteMeal={handleDeleteMeal}
-              onStartMeal={() => setActiveView("builder")}
+              deletingMealId={deletingMealId}
+              onDeleteMeal={(mealId) => void handleDeleteMeal(mealId)}
+              onStartMeal={() => openBuilder("barcode")}
             />
           </div>
         ) : (
           <MealBuilder
+            key={builderMountKey}
             dateKey={dateKey}
+            isToday={dateKey === todayKey}
+            initialMethod={builderInitialMethod}
             mealName={mealName}
             onChangeMealName={setMealName}
             stagedItems={stagedItems}
+            recentMeals={recentMeals}
+            isSavingMeal={isSavingMeal}
+            loggingMealId={loggingMealId}
             onAddIngredients={handleAddIngredients}
-            onUpdateGrams={handleUpdateStagedGrams}
+            onUpdateQuantity={handleUpdateStagedQuantity}
+            onUpdateUnit={handleUpdateStagedUnit}
+            onUpdateGramsPerPiece={handleUpdateStagedGramsPerPiece}
             onRemoveItem={handleRemoveStagedItem}
             onClearAll={handleClearStaged}
-            onSaveMeal={handleSaveMeal}
+            onSaveMeal={() => void handleSaveMeal()}
+            onLogMealAgain={(meal) => void handleLogMealAgain(meal)}
+            onLoadMealToEdit={handleLoadMealToEdit}
             onBackToToday={() => setActiveView("today")}
           />
         )}
@@ -301,12 +621,12 @@ export function MacroLensApp() {
             }`}
           >
             <LayoutDashboard className="h-4 w-4" />
-            Today
+            Dashboard
           </button>
           <button
             id="nav-mobile-builder"
             type="button"
-            onClick={() => setActiveView("builder")}
+            onClick={() => openBuilder("barcode")}
             className={`relative flex h-12 items-center justify-center gap-2 rounded-xl text-xs font-bold transition ${
               activeView === "builder"
                 ? "bg-emerald text-white"
@@ -335,7 +655,7 @@ export function MacroLensApp() {
         isOpen={isGoalsOpen}
         goals={goals}
         onClose={() => setIsGoalsOpen(false)}
-        onSave={handleSaveGoals}
+        onSave={(nextGoals) => void handleSaveGoals(nextGoals)}
       />
 
       {/* Ephemeral Toast Notification */}

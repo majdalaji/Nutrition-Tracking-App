@@ -1,26 +1,122 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
+/**
+ * MacroLens Warm Editorial Athletic Design System
+ *
+ * Palette philosophy:
+ * - Warm alabaster stone canvas (#F6F5F1) with crisp white surfaces and fine hairlines.
+ * - Deep botanical emerald (#15614B) for primary actions and brand identity.
+ * - Distinct, muted earth-toned accents for macronutrients:
+ *   Calories (Forest #182620), Protein (Terracotta #C85A32),
+ *   Carbs (Amber Ochre #C98A1A), Fat (Sage Teal #2A7B76).
+ */
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  /* Surfaces */
+  --color-canvas: #f6f5f1;
+  --color-surface: #ffffff;
+  --color-surface-muted: #efece5;
+  --color-surface-subtle: #faf9f6;
+
+  /* Ink & Borders */
+  --color-ink: #141b17;
+  --color-ink-secondary: #5b6660;
+  --color-ink-muted: #7b8680;
+  --color-border: rgba(20, 27, 23, 0.09);
+  --color-border-strong: rgba(20, 27, 23, 0.16);
+
+  /* Brand & Semantic Accents */
+  --color-emerald: #15614b;
+  --color-emerald-hover: #0f4c3a;
+  --color-emerald-soft: #e8f3ee;
+  --color-danger: #b83b3b;
+  --color-danger-soft: #fbefef;
+  --color-warning: #a16207;
+  --color-warning-soft: #fef6e4;
+
+  /* Nutrition Macro Palette */
+  --color-kcal: #182620;
+  --color-protein: #c85a32;
+  --color-protein-soft: #f9ebe5;
+  --color-carbs: #c98a1a;
+  --color-carbs-soft: #faf1de;
+  --color-fat: #2a7b76;
+  --color-fat-soft: #e6f2f1;
+
+  /* Typography */
+  --font-sans: var(--font-plus-jakarta), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, monospace;
+
+  /* Elevation */
+  --shadow-card: 0 1px 2px rgba(20, 27, 23, 0.04), 0 8px 24px -12px rgba(20, 27, 23, 0.08);
+  --shadow-elevated: 0 16px 40px -16px rgba(20, 27, 23, 0.18), 0 2px 6px rgba(20, 27, 23, 0.06);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+html {
+  background-color: var(--color-canvas);
+  color: var(--color-ink);
+  -webkit-tap-highlight-color: transparent;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background-color: var(--color-canvas);
+  color: var(--color-ink);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  overflow-x: clip;
+}
+
+/* Remove default browser number spinners for cleaner inline gram inputs. */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+input[type="number"] {
+  -moz-appearance: textfield;
+}
+
+/* Ensure html5-qrcode video stream crops cleanly inside our rounded viewfinder. */
+#barcode-reader video {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover !important;
+  border-radius: 0.75rem;
+}
+
+#barcode-reader {
+  border: none !important;
+}
+
+/* Subtle fade-up animation for newly mounted cards, rows, and toasts. */
+@keyframes surface-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-enter {
+  animation: surface-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Gentle progress transition honoring reduced-motion preferences. */
+@media (prefers-reduced-motion: reduce) {
+  .animate-enter {
+    animation: none;
+  }
+}
+
+/* Safe-area bottom padding helper for notched mobile viewports. */
+.pb-safe {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+
+.card-surface {
+  background-color: var(--color-surface);
+  border: 1px solid var(--color-border);
+  box-shadow: var(--shadow-card);
 }

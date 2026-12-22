@@ -1,7 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -73,7 +72,7 @@ function toErrorMessage(error: unknown, fallback: string): string {
  * surfaces clear error banners on any cloud sync failure.
  */
 export function MacroLensApp({ userId, userEmail }: MacroLensAppProps) {
-  const router = useRouter();
+  const isSigningOutRef = useRef(false);
 
   const [hydrated, setHydrated] = useState(false);
   const [activeView, setActiveView] = useState<AppView>("today");
@@ -105,15 +104,14 @@ export function MacroLensApp({ userId, userEmail }: MacroLensAppProps) {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event) => {
-      if (event === "SIGNED_OUT") {
-        router.replace("/login");
-        router.refresh();
+      if (event === "SIGNED_OUT" && !isSigningOutRef.current) {
+        window.location.assign("/login");
       }
     });
     return () => {
       subscription.unsubscribe();
     };
-  }, [router]);
+  }, []);
 
   // Initial hydration from Supabase (goals, today's meals, recent meals) + local draft.
   useEffect(() => {
@@ -422,18 +420,41 @@ export function MacroLensApp({ userId, userEmail }: MacroLensAppProps) {
   };
 
   const handleSignOut = async () => {
-    if (isSigningOut) return;
+    if (isSigningOutRef.current) return;
+    isSigningOutRef.current = true;
     setIsSigningOut(true);
+
+    try {
+      await nutritionStorage.clearDraftIngredients(userId);
+    } catch {
+      // Non-fatal: continue signing out even if localStorage is blocked.
+    }
+
     try {
       const supabase = createClient();
-      await supabase.auth.signOut();
-      await nutritionStorage.clearDraftIngredients(userId);
-      router.replace("/login");
-      router.refresh();
-    } catch (error) {
-      setSyncError(toErrorMessage(error, "Could not sign out right now."));
-      setIsSigningOut(false);
+      const timeout = new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 2500);
+      });
+      // Bound client-side signOut so browser locks or stalled tabs cannot hang the UI.
+      await Promise.race([
+        supabase.auth.signOut({ scope: "local" }),
+        timeout,
+      ]);
+    } catch {
+      // Server route below guarantees auth cookies are cleared.
     }
+
+    try {
+      await fetch("/auth/signout", {
+        method: "POST",
+        credentials: "same-origin",
+        signal: AbortSignal.timeout(3500),
+      });
+    } catch {
+      // Always proceed to /login so stale authenticated state cannot persist in the UI.
+    }
+
+    window.location.assign("/login");
   };
 
   return (

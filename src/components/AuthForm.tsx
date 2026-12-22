@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import {
   AlertTriangle,
   ArrowRight,
@@ -46,7 +46,6 @@ function getInitialErrorFromQuery(code: string | null): string | null {
  * and clean confirmation/error states.
  */
 export function AuthForm() {
-  const router = useRouter();
   const searchParams = useSearchParams();
   const safeNext = getSafeNextPath(searchParams.get("next"));
   const queryError = getInitialErrorFromQuery(searchParams.get("error"));
@@ -102,8 +101,7 @@ export function AuthForm() {
           return;
         }
 
-        router.replace(safeNext);
-        router.refresh();
+        window.location.assign(safeNext);
         return;
       }
 
@@ -126,8 +124,7 @@ export function AuthForm() {
       }
 
       if (data.session) {
-        router.replace(safeNext);
-        router.refresh();
+        window.location.assign(safeNext);
         return;
       }
 

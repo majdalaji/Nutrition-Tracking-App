@@ -42,6 +42,9 @@ function copyResponseAuthState(
  */
 export async function updateSession(request: NextRequest): Promise<NextResponse> {
   const pathname = request.nextUrl.pathname;
+  if (pathname === "/auth/signout") {
+    return NextResponse.next({ request });
+  }
   const isApiPath = pathname.startsWith("/api/");
   const isAuthPath = pathname === "/login" || pathname.startsWith("/auth");
   const isPublicPath = isApiPath || isAuthPath;

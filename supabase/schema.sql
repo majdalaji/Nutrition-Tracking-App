@@ -64,7 +64,29 @@ create index if not exists meals_user_created_at_idx
   on public.meals (user_id, created_at desc);
 
 -- -----------------------------------------------------------------------------
--- 3. Row Level Security (RLS)
+-- 3. Table Privileges (Required for Supabase Data API access)
+-- -----------------------------------------------------------------------------
+-- Supabase stopped automatically granting Data API privileges to `anon` and
+-- `authenticated` on newly created tables in 2026. Without explicit GRANTs,
+-- Postgres rejects queries with SQLSTATE 42501 ("permission denied for table")
+-- BEFORE Row Level Security (RLS) policies are even evaluated.
+--
+-- Grant least-privilege access strictly to `authenticated` (plus `service_role`
+-- for server/admin maintenance) while keeping `anon` revoked; RLS below enforces
+-- per-user row isolation.
+grant usage on schema public to authenticated;
+
+revoke all on table public.user_goals from anon;
+revoke all on table public.meals from anon;
+
+grant select, insert, update, delete on table public.user_goals to authenticated;
+grant select, insert, update, delete on table public.meals to authenticated;
+
+grant all on table public.user_goals to service_role;
+grant all on table public.meals to service_role;
+
+-- -----------------------------------------------------------------------------
+-- 4. Row Level Security (RLS)
 -- -----------------------------------------------------------------------------
 -- Enable RLS on both tables so authenticated users can read, insert, update,
 -- and delete strictly their own rows (matched via `(select auth.uid())`).

@@ -105,8 +105,17 @@ function formatSupabaseError(error: SupabaseLikeError, fallback: string): Error 
     );
   }
   if (error.code === "42501") {
+    const detail = error.message?.trim();
+    const isRlsPolicyError = detail?.toLowerCase().includes("row-level security");
+
+    if (isRlsPolicyError) {
+      return new Error(
+        `Permission denied by Row Level Security (${detail}). Please sign in again and verify supabase/schema.sql policies.`
+      );
+    }
+
     return new Error(
-      "Permission denied by Row Level Security. Please sign in again and verify supabase/schema.sql policies."
+      `Database role lacks table privileges${detail ? ` (${detail})` : ""}. Re-run supabase/schema.sql in your Supabase SQL Editor to apply the GRANT statements for authenticated users.`
     );
   }
   if (error.code === "PGRST301" || error.message?.toLowerCase().includes("jwt")) {

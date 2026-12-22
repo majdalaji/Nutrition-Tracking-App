@@ -130,6 +130,7 @@ macrolens/
    - `public.user_goals` (`user_id`, `calories`, `protein_g`, `carbs_g`, `fat_g`)
    - `public.meals` (`id`, `user_id`, `meal_name`, `logged_date`, `items` JSONB, `total_calories`, `total_protein_g`, `total_carbs_g`, `total_fat_g`, `created_at`)
    - Performance indexes on `(user_id, logged_date desc, created_at desc)` and `(user_id, created_at desc)`
+   - Explicit `SELECT`, `INSERT`, `UPDATE`, `DELETE` table `GRANT`s for `authenticated` (required on Supabase projects created since 2026) and `service_role`, with `anon` revoked
    - **Row Level Security (RLS)** policies (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) scoped strictly to `(select auth.uid()) = user_id` for `authenticated` users.
 5. (Optional for email confirmation links) Go to **Authentication → URL Configuration** and add `http://localhost:3000/auth/callback` (and your production URL `https://your-domain.com/auth/callback`) under **Redirect URLs**.
    - Note: For instant sign-up during local development, you can disable **Confirm email** under **Authentication → Providers → Email**.

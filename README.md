@@ -156,7 +156,7 @@ NEXT_PUBLIC_SUPABASE_URL=https://your-project-ref.supabase.co
 NEXT_PUBLIC_SUPABASE_ANON_KEY=your_supabase_anon_or_publishable_key
 ```
 
-> **Note:** `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` is also supported as a fallback if you prefer Supabase's newer publishable key naming. Never prefix `GEMINI_API_KEY` with `NEXT_PUBLIC_`.
+> **Note:** Set `NEXT_PUBLIC_SUPABASE_URL` to your bare Project URL (`https://your-project-ref.supabase.co`, **without** `/rest/v1`—copying the Data API URL causes `Invalid path specified in request URL`). `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` is also supported as a fallback if you prefer Supabase's newer publishable key naming. Never prefix `GEMINI_API_KEY` with `NEXT_PUBLIC_`.
 
 ### 3. Running Locally
 

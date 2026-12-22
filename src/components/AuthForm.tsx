@@ -107,11 +107,16 @@ export function AuthForm() {
         return;
       }
 
+      const emailRedirectTo =
+        safeNext === "/"
+          ? `${window.location.origin}/auth/callback`
+          : `${window.location.origin}/auth/callback?next=${encodeURIComponent(safeNext)}`;
+
       const { data, error: signUpError } = await supabase.auth.signUp({
         email: trimmedEmail,
         password,
         options: {
-          emailRedirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(safeNext)}`,
+          emailRedirectTo,
         },
       });
 
